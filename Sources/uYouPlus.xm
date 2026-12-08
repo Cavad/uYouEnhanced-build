@@ -6,6 +6,14 @@
 #import <YouTubeHeader/YTFrostedGlassView.h>
 #import <YouTubeHeader/YTOfflineButtonPressedResponderEvent.h>
 
+// uYou's downloader entry point. Declared in uYouPatches.h, which this file
+// does not import; without a visible declaration ARC rejects the call below
+// ("no known instance method for selector"), which broke upstream's build
+// of main-UPDATED at 8e720ce.
+@interface NSObject (UYTDownloadsManagerShortsLinks)
+- (void)getLinksLocallyPlayerItem:(id)item videoID:(id)videoID sourceView:(id)sourceView isShorts:(BOOL)isShorts;
+@end
+
 #pragma mark - Localization Bundle
 
 // Tweak's bundle for Localizations support - @PoomSmart - https://github.com/PoomSmart/YouPiP/commit/aea2473f64c75d73cab713e1e2d5d0a77675024f
