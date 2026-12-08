@@ -22,6 +22,8 @@ BOOL uYouIsSideStore();
 - (void)addMetadataToAudioForDownloadItem:(id)item;
 - (void)mergeAudioWithMP4VideoForDownloadItem:(id)item;
 - (void)mergeAudioWithVideoForDownloadItem:(id)item;
+- (id)downloadItemForIdentifier:(id)identifier;
+- (void)executeCallback:(long long)executionID :(int)returnCode;
 - (int)convertVideo:(id)video toAudio:(id)audio;
 - (void)convertAsyncMkvToMp4:(id)path forUYouItem:(id)item;
 - (void)setupURLSessionConfiguration;
@@ -50,6 +52,8 @@ BOOL uYouIsSideStore();
 @property (nonatomic, strong) NSURL *remoteURL;
 @property (nonatomic, strong) id uYouItem;
 @property (nonatomic, strong) id downloadIdentifier;
+@property (nonatomic, assign) NSUInteger status;
+@property (nonatomic, strong) NSError *error;
 - (BOOL)isDownloadFinished;
 @end
 
@@ -66,6 +70,11 @@ BOOL uYouIsSideStore();
 - (NSString *)cachedVideoPath;
 - (NSString *)tmpAudioPath;
 - (NSString *)tmpVideoPath;
+- (NSString *)tmpMP4Path;
+- (NSString *)tmpMKVPath;
+@property (nonatomic, assign) BOOL isConverting;
+@property (nonatomic, copy) NSString *conversionInfoText;
+@property (nonatomic, assign) int type;
 @end
 
 @interface RequestItem : NSObject

@@ -1,4 +1,5 @@
 #import "uYouPlusPatches.h"
+#import "UYTDownloadPlayback.h"
 #import <fcntl.h>
 #import <unistd.h>
 
@@ -432,7 +433,7 @@ static BOOL showNativeShareSheet(NSString *serializedShareEntity, UIView *source
 - (void)setNowPlayingInfo:(NSDictionary *)info {
     UIApplication *app = [UIApplication sharedApplication];
     BOOL isActive = (app != nil && app.applicationState == UIApplicationStateActive);
-    if (info != nil && isActive) {
+    if (info != nil && isActive && !UYTDownloadedPlaybackOwnsAudioSession()) {
         return;
     }
     %orig;
@@ -476,7 +477,7 @@ static BOOL UYTIsJailbroken(void) {
                         object:nil queue:[NSOperationQueue mainQueue]
                    usingBlock:^(NSNotification *note) {
             @try {
-                [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
+                if (!UYTDownloadedPlaybackOwnsAudioSession()) [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
             } @catch (NSException *e) {}
         }];
     }

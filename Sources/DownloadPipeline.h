@@ -73,8 +73,9 @@ BOOL UYTPipelineItemIsAudioLeg(id _Nullable item);
 /// the player's SABR stream and progressive muxed streams. Calls back on
 /// the main queue; url is nil when
 /// nothing works ("network" in how = offline, retry later).
+typedef void (^UYTWorkingSourceCompletion)(NSURL * _Nullable url, NSString *how, BOOL wholeFile);
 void UYTPipelineFindWorkingURL(NSString *vid, BOOL audio, NSInteger wantItag, NSSet<NSString *> * _Nullable excluded,
-                               void (^done)(NSURL * _Nullable url, NSString *how));
+                               UYTWorkingSourceCompletion done);
 
 /// Point a DownloadItem at a verified source (bypasses re-selection once).
 void UYTPipelineForceRemoteURL(id _Nullable item, NSURL * _Nullable url);

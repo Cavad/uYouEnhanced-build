@@ -379,7 +379,8 @@ static NSArray<NSNumber *> *UYTClientOrder(BOOL muxed) {
     body[@"playbackContext"] = @{@"contentPlaybackContext": @{@"html5Preference": @"HTML5_PREF_WANTS"}};
 
     NSURL *url = [NSURL URLWithString:UYTInnertubeURL];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:15];
     req.HTTPMethod = @"POST";
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [req setValue:[self userAgentForClientIndex:idx] forHTTPHeaderField:@"User-Agent"];
@@ -1023,6 +1024,7 @@ void UYTWriteFinalDownloadProgress(id item, NSString *filePath) {
 }
 
 @interface AFURLSessionManagerTaskDelegate : NSObject
+@property (nonatomic, strong) NSURL *downloadFileURL;
 @end
 
 static NSString *UYTURLItag(NSURL *url) {
@@ -1257,7 +1259,9 @@ didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSe
     completionHandler(NSURLSessionResponseCancel);   // never pull the body
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
-    [self finish:task status:-1];   // no-op if the response already answered
+    BOOL offline = [error.domain isEqualToString:NSURLErrorDomain] &&
+        (error.code == NSURLErrorNotConnectedToInternet || error.code == NSURLErrorDataNotAllowed);
+    [self finish:task status:offline ? -2 : -1];   // no-op if the response already answered
 }
 @end
 
@@ -1276,18 +1280,17 @@ static void UYTProbeMediaURL(NSURL *url, void (^done)(NSInteger status)) {
     // connection does not end the whole repair as "offline".
     void (^probeOnce)(unsigned long long, void (^)(NSInteger)) = ^(unsigned long long from, void (^cb)(NSInteger)) {
         UYTProbeRange(url, from, ^(NSInteger st) {
-            if (st > 0) { cb(st); return; }
+            if (st != -1) { cb(st); return; }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
                            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ UYTProbeRange(url, from, cb); });
         });
     };
     probeOnce(0, ^(NSInteger head) {
         unsigned long long clen = strtoull([UYTURLParam(url, @"clen") ?: @"0" UTF8String], NULL, 10);
-        if ((head != 200 && head != 206) || clen <= 4096) { done(head); return; }
-        probeOnce(clen - 1024, ^(NSInteger tail) {
-            // A 200 to a nonzero range returned bytes from the start.
-            done(tail == 200 ? 416 : tail);
-        });
+        // HTTP 200 indicates the host ignored Range and can be tried as a
+        // whole-file request. A 206 head calls for a real tail probe.
+        if (head != 206 || clen <= 4096) { done(head); return; }
+        probeOnce(clen - 1024, done);
     });
 }
 
@@ -1315,11 +1318,11 @@ static void UYTProbeRange(NSURL *url, unsigned long long from, void (^done)(NSIn
 // playing), 3 = muxed progressive streams (itag 18: 360p with AAC audio,
 // still served completely), then give up.
 static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutableSet<NSString *> *excluded,
-                         NSUInteger phase, void (^done)(NSURL *url, NSString *how));
+                         NSUInteger phase, UYTWorkingSourceCompletion done);
 
 static void UYTProbeCandidates(NSString *vid, BOOL audio, NSMutableSet<NSString *> *excluded,
                                NSArray<UYTStreamFormat *> *cands, NSUInteger i,
-                               void (^done)(NSURL *url, NSString *how), dispatch_block_t exhausted) {
+                               UYTWorkingSourceCompletion done, dispatch_block_t exhausted) {
     if (i >= cands.count || i >= 10) {
         exhausted();
         return;
@@ -1337,30 +1340,30 @@ static void UYTProbeCandidates(NSString *vid, BOOL audio, NSMutableSet<NSString 
         if (st == 200 || st == 206) {
             UYTPipelineReportMediaStatus(u, st);
             done(u, [NSString stringWithFormat:@"%@ via %@%@", UYTFormatDesc(f), UYTPipelineClientNameForMediaURL(u) ?: @"?",
-                     (f.hasAudio && f.hasVideo) ? @" (muxed fallback)" : @""]);
+                     (f.hasAudio && f.hasVideo) ? @" (muxed fallback)" : @""], st == 200);
             return;
         }
-        if (st <= 0) {   // no network: not the source's fault, retry later
-            done(nil, @"network");
+        if (st == -2) {  // device is offline; keep the retry budget
+            done(nil, @"network", NO);
             return;
         }
         if (st == 401 || st == 403 || st == 410) UYTPipelineReportMediaStatus(u, st);
-        [excluded addObject:source];
+        if (st > 0) [excluded addObject:source];
         UYTProbeCandidates(vid, audio, excluded, cands, i + 1, done, exhausted);
     });
 }
 
 static void UYTHealWithMuxed(NSString *vid, BOOL audio, NSMutableSet<NSString *> *excluded,
-                             NSArray<NSNumber *> *order, NSUInteger attempt, void (^done)(NSURL *url, NSString *how)) {
+                             NSArray<NSNumber *> *order, NSUInteger attempt, UYTWorkingSourceCompletion done) {
     if (attempt >= order.count) {
-        done(nil, @"no working adaptive, SABR, or muxed source");
+        done(nil, @"No working adaptive, SABR, or muxed source", NO);
         return;
     }
     // Fetch fresh progressive URLs and keep searching if all of one client's
     // URLs are excluded or fail the probe. Cooldowns reflect adaptive refusals.
     [UYTDownloadPipeline tryClient:order[attempt].intValue onVideo:vid progress:nil completion:^(NSArray<UYTStreamFormat *> *formats, NSError *error) {
         if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorNotConnectedToInternet) {
-            done(nil, @"network");
+            done(nil, @"network", NO);
             return;
         }
         NSArray<UYTStreamFormat *> *cands = UYTCandidateFormatsEx(formats ?: @[], audio, 0, excluded, NO, YES);
@@ -1371,7 +1374,7 @@ static void UYTHealWithMuxed(NSString *vid, BOOL audio, NSMutableSet<NSString *>
 }
 
 static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutableSet<NSString *> *excluded,
-                         NSUInteger phase, void (^done)(NSURL *url, NSString *how)) {
+                         NSUInteger phase, UYTWorkingSourceCompletion done) {
     if (phase == 2) {
         if ([excluded containsObject:@"sabr"] || !UYTSABRHasValidCaptureForVideoID(vid)) {
             UYTDebugInfo(@"[UYTHeal] %@: no usable SABR capture - trying muxed streams", vid);
@@ -1384,7 +1387,7 @@ static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutabl
             NSString *staged = [docs stringByAppendingPathComponent:
                                 [NSString stringWithFormat:@"Downloaded/%@.%@", vid, audio ? @"m4a" : @"mp4"]];
             if (success && UYTSizeOfFile(staged) > 0) {
-                done([NSURL fileURLWithPath:staged], @"the player's SABR stream");
+                done([NSURL fileURLWithPath:staged], @"the player's SABR stream", NO);
             } else {
                 UYTDebugWarn(@"[UYTHeal] %@: SABR fallback failed (%@) - trying muxed", vid, error ?: @"?");
                 UYTHealPhase(vid, audio, wantItag, excluded, 3, done);
@@ -1410,7 +1413,7 @@ static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutabl
         }
         if (!merged.count && [error.domain isEqualToString:NSURLErrorDomain] &&
             error.code == NSURLErrorNotConnectedToInternet) {
-            done(nil, @"network");
+            done(nil, @"network", NO);
             return;
         }
         if (merged.count) UYTResolvedEntrySet(vid, @"formats", merged);
@@ -1424,11 +1427,11 @@ static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutabl
 }
 
 void UYTPipelineFindWorkingURL(NSString *vid, BOOL audio, NSInteger wantItag, NSSet<NSString *> *excluded,
-                               void (^done)(NSURL * _Nullable url, NSString *how)) {
+                               UYTWorkingSourceCompletion done) {
     if (!vid.length || !done) return;
     NSMutableSet<NSString *> *ex = [excluded mutableCopy] ?: [NSMutableSet set];
-    void (^finish)(NSURL *, NSString *) = ^(NSURL *u, NSString *how) {
-        dispatch_async(dispatch_get_main_queue(), ^{ done(u, how ?: @""); });
+    UYTWorkingSourceCompletion finish = ^(NSURL *u, NSString *how, BOOL wholeFile) {
+        dispatch_async(dispatch_get_main_queue(), ^{ done(u, how ?: @"", wholeFile); });
     };
     UYTHealPhase(vid, audio, wantItag, ex, 0, finish);
 }
@@ -1453,31 +1456,68 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
 - (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task
  didFinishDownloadingToURL:(NSURL *)location {
     NSURL *url = task.originalRequest.URL ?: task.currentRequest.URL;
-    DownloadItem *item = UYTIsGoogleVideoDownload(url) ? UYTResumableTrackedItem(task) : nil;
-    if (item && [task.response isKindOfClass:[NSHTTPURLResponse class]]) {
-        NSInteger status = ((NSHTTPURLResponse *)task.response).statusCode;
-        if (status >= 400) return;   // AF would move the HTTP error body to the media destination.
-    }
-    BOOL muxedAudio = item && (UYTPipelineItemIsAudioLeg(item) || UYTIsAudioOnly(item.videoID)) &&
-        ([UYTURLItag(url) isEqualToString:@"18"] || [UYTURLParam(url, @"mime") hasPrefix:@"video/"]);
-    if (!muxedAudio) {
+    DownloadItem *item = UYTResumableTrackedItem(task);
+    if (!item) {
         %orig;
         return;
     }
+    if ([item valueForKey:@"downloadTask"] != task) return;
+    NSInteger status = [task.response isKindOfClass:[NSHTTPURLResponse class]]
+        ? ((NSHTTPURLResponse *)task.response).statusCode : 0;
+    if (status >= 400) return;   // AF would move the HTTP error body to the media destination.
 
-    // The audio slot can have a .webm name even when its bytes are M4A.
-    // Extract AAC here so uYou's metadata and merge paths receive audio only.
-    NSString *name = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"m4a"];
-    NSString *output = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
-    if (!UYTFFExtractMP4AudioToM4a(location.path, output)) {
-        NSError *error = [NSError errorWithDomain:@"UYTDownload" code:-1
-                                         userInfo:@{NSLocalizedDescriptionKey: @"Could not extract audio from the fallback stream"}];
-        objc_setAssociatedObject(task, UYTDownloadResultErrorKey, error, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    unsigned long long bytes = UYTSizeOfFile(location.path);
+    long long expected = task.response.expectedContentLength;
+    long long streamLength = [UYTURLParam(url, @"clen") longLongValue];
+    if (streamLength > 0 && ![task.originalRequest valueForHTTPHeaderField:@"Range"].length) expected = streamLength;
+    NSString *mime = task.response.MIMEType.lowercaseString;
+    if (!bytes || (expected > 0 && bytes != (unsigned long long)expected) ||
+        [mime hasPrefix:@"text/"] || [mime isEqualToString:@"application/json"]) {
+        NSError *failure = [NSError errorWithDomain:@"UYTDownload" code:NSURLErrorBadServerResponse
+                                          userInfo:@{NSLocalizedDescriptionKey: @"Incomplete or invalid media response"}];
+        objc_setAssociatedObject(task, UYTDownloadResultErrorKey, failure, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
-    UYTDebugInfo(@"[UYTPipeline] extracted audio from muxed itag=%@ for %@", UYTURLItag(url), item.videoID);
-    %orig(session, task, [NSURL fileURLWithPath:output]);
-    [[NSFileManager defaultManager] removeItemAtPath:output error:nil];
+    BOOL muxedAudio = UYTIsGoogleVideoDownload(url) && (UYTPipelineItemIsAudioLeg(item) || UYTIsAudioOnly(item.videoID)) &&
+        ([UYTURLItag(url) isEqualToString:@"18"] || [UYTURLParam(url, @"mime") hasPrefix:@"video/"]);
+    NSURL *source = location;
+    if (muxedAudio) {
+        // Use a unique staging path so a concurrent audio download cannot
+        // replace this task's extracted track before AF installs it.
+        NSString *name = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"m4a"];
+        NSString *output = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+        if (!UYTFFExtractMP4AudioToM4a(location.path, output)) {
+            NSError *error = [NSError errorWithDomain:@"UYTDownload" code:-1
+                                             userInfo:@{NSLocalizedDescriptionKey: @"Could not extract audio from the fallback stream"}];
+            objc_setAssociatedObject(task, UYTDownloadResultErrorKey, error, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        UYTDebugInfo(@"[UYTPipeline] extracted audio from muxed itag=%@ for %@", UYTURLItag(url), item.videoID);
+        source = [NSURL fileURLWithPath:output];
+        bytes = UYTSizeOfFile(output);
+    }
+
+    // The bundled AF delegate uses a move which fails if a previous attempt
+    // left the leg on disk. Replace a stale leg atomically before completion.
+    NSString *destination = item.filePath;
+    NSFileManager *files = [NSFileManager defaultManager];
+    NSError *moveError = nil;
+    NSURL *target = destination.length ? [NSURL fileURLWithPath:destination] : nil;
+    BOOL directory = NO;
+    if (target && [files fileExistsAtPath:destination isDirectory:&directory] && !directory) {
+        if ([files replaceItemAtURL:target withItemAtURL:source backupItemName:nil options:0 resultingItemURL:nil error:&moveError]) {
+            self.downloadFileURL = target;
+        }
+    } else {
+        %orig(session, task, source);
+    }
+
+    if (moveError || !target || UYTSizeOfFile(destination) != bytes) {
+        NSError *failure = moveError ?: [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError
+                                                        userInfo:@{NSLocalizedDescriptionKey: @"Could not save the downloaded media"}];
+        objc_setAssociatedObject(task, UYTDownloadResultErrorKey, failure, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (muxedAudio) [files removeItemAtURL:source error:nil];
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
@@ -1534,7 +1574,12 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
     // Network drop / timeout on a download: keep it away from uYou (which
     // would mark the item failed) and restart the item instead - the bytes
     // already fetched are replayed from UYTResumable's cache.
-    if (UYTResumableHandleTaskCompletion(task, error)) return;
+    if (UYTResumableHandleTaskCompletion(task, error, ^(NSError *failure) {
+        [session.delegateQueue addOperationWithBlock:^{
+            id item = UYTResumableTrackedItem(task);
+            if (item && [item valueForKey:@"downloadTask"] == task) %orig(session, task, failure);
+        }];
+    })) return;
     %orig(session, task, error);
 }
 %end
@@ -1732,7 +1777,7 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
                      [self valueForKey:@"filePath"], [self valueForKey:@"cachedPath"]);
     } @catch (NSException *e) {}
 
-    %orig;
+    UYTResumableCreateTaskForItem(self, ^{ %orig; });
 
     @try {
         id task = nil;

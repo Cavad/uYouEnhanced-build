@@ -32,6 +32,7 @@ void UYTResumableRegisterDownloadURL(NSString * _Nullable videoID, NSURL * _Null
 /// Associate a uYou download task with the DownloadItem that owns it.
 void UYTResumableTrackTask(id _Nullable item, NSURLSessionTask * _Nullable task);
 id _Nullable UYTResumableTrackedItem(NSURLSessionTask *task);
+void UYTResumableCreateTaskForItem(id item, dispatch_block_t create);
 
 /// Accepts absolute HTTP(S) URLs and locally staged media files.
 BOOL UYTResumableCanLoadURL(NSURL * _Nullable url);
@@ -44,7 +45,8 @@ void UYTResumableNoteUserStopped(id _Nullable item);
 
 /// Call from AF's task-delegate completion. Returns YES when the coordinator
 /// takes over retrying or resolving a replacement for the failed task.
-BOOL UYTResumableHandleTaskCompletion(NSURLSessionTask *task, NSError * _Nullable error);
+BOOL UYTResumableHandleTaskCompletion(NSURLSessionTask *task, NSError * _Nullable error,
+                                      void (^reportFailure)(NSError *error));
 
 #ifdef __cplusplus
 }
