@@ -6,6 +6,10 @@
 #import "SettingsKeys.h"
 #import "AppIconOptionsController.h"
 #import "UYTLog.h"
+#import "UYTResumableDownloads.h"
+
+// Localized string with an English fallback for keys a language file lacks.
+#define LOC_OR(key, fallback) ({ NSString *_uytKey = (key); NSString *_uytStr = LOC(_uytKey);     (_uytStr.length && ![_uytStr isEqualToString:_uytKey]) ? _uytStr : (fallback); })
 
 #define VERSION_STRING [[NSString stringWithFormat:@"%@", @(OS_STRINGIFY(TWEAK_VERSION))] stringByReplacingOccurrencesOfString:@"\"" withString:@""]
 #define SHOW_RELAUNCH_YT_SNACKBAR [[%c(GOOHUDManagerInternal) sharedInstance] showMessageMainThread:[%c(YTHUDMessage) messageWithText:LOC(@"RESTART_YOUTUBE")]]
@@ -887,6 +891,45 @@ NSString *cacheDescription = [NSString stringWithFormat:@"%@", GetCacheSize()];
         }
     ];
     [sectionItems addObject:versionSpoofer];
+
+    # pragma mark - Downloads
+    SECTION_HEADER(LOC_OR(@"DOWNLOADS_SECTION", @"Downloads"));
+    YTSettingsSectionItem *downloadConnections = [%c(YTSettingsSectionItem)
+        itemWithTitle:LOC_OR(@"DOWNLOAD_CONNECTIONS", @"Connections per download")
+        accessibilityIdentifier:nil
+        detailTextBlock:^NSString *() {
+            return [NSString stringWithFormat:@"%lu", (unsigned long)UYTResumableConnectionCount()];
+        }
+        selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
+            // Each video downloads as a video and an audio stream; this many
+            // Range requests run at once for EACH stream.
+            NSArray<NSNumber *> *choices = @[@1, @2, @3, @4, @6, @8];
+            NSMutableArray<YTSettingsSectionItem *> *rows = [NSMutableArray array];
+            NSUInteger selected = 0;
+            NSUInteger current = UYTResumableConnectionCount();
+            for (NSUInteger i = 0; i < choices.count; i++) {
+                NSInteger value = choices[i].integerValue;
+                if ((NSUInteger)value == current) selected = i;
+                NSString *title = value == 1
+                    ? LOC_OR(@"DOWNLOAD_CONNECTIONS_DEFAULT", @"1 (default)")
+                    : [NSString stringWithFormat:@"%ld", (long)value];
+                [rows addObject:[YTSettingsSectionItemClass checkmarkItemWithTitle:title titleDescription:nil
+                    selectBlock:^BOOL (YTSettingsCell *rowCell, NSUInteger rowIndex) {
+                        [[NSUserDefaults standardUserDefaults] setInteger:value forKey:UYTResumableConnectionsKey];
+                        [settingsViewController reloadData];
+                        return YES;
+                    }]];
+            }
+            YTSettingsPickerViewController *picker = [[%c(YTSettingsPickerViewController) alloc]
+                initWithNavTitle:LOC_OR(@"DOWNLOAD_CONNECTIONS", @"Connections per download")
+                pickerSectionTitle:LOC_OR(@"DOWNLOAD_CONNECTIONS_DESC",
+                    @"More connections download each video and audio stream in parallel pieces. Faster on good networks; YouTube may slow very high values. Applies to new and resumed downloads.")
+                rows:rows selectedItemIndex:selected parentResponder:[self parentResponder]];
+            [settingsViewController pushViewController:picker];
+            return YES;
+        }
+    ];
+    [sectionItems addObject:downloadConnections];
 
     # pragma mark - Miscellaneous
     SECTION_HEADER(LOC(@"MISCELLANEOUS"));

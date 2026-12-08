@@ -3,7 +3,9 @@
 #import <objc/runtime.h>
 #import "DownloadPipeline.h"
 #import "UYTFileSize.h"
+#import "UYTResumableDownloads.h"
 #import <UIKit/UIKit.h>
+#import <sys/utsname.h>
 
 @interface DownloadsManager : NSObject
 + (instancetype)sharedInstance;
@@ -46,11 +48,17 @@ static NSString *UYTIOSVersion(void) {
     return cached;
 }
 
+// Innertube's IOS client expects the hardware identifier ("iPhone16,2"), as
+// the real app sends it; -[UIDevice model] only says "iPhone".
 static NSString *UYTIOSModel(void) {
     static NSString *cached = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        cached = [[UIDevice currentDevice] model] ?: @"iPhone";
+        struct utsname info;
+        NSString *machine = nil;
+        if (uname(&info) == 0) machine = [NSString stringWithCString:info.machine encoding:NSUTF8StringEncoding];
+        if (![machine hasPrefix:@"iPhone"] && ![machine hasPrefix:@"iPad"] && ![machine hasPrefix:@"iPod"]) machine = nil;
+        cached = machine.length ? machine : @"iPhone16,2";
     });
     return cached;
 }
@@ -59,6 +67,16 @@ static NSString *UYTIOSModel(void) {
 #import "YTSigDecipher.h"
 
 @implementation UYTStreamFormat
+// The rank caches use -1 as "not computed yet". NSObject zero-fills ivars, so
+// without this every format read back a cached rank of 0 and ranking silently
+// degraded to "highest bitrate wins" (picking VP9/AV1 webm over mp4/avc1).
+- (instancetype)init {
+    if ((self = [super init])) {
+        _containerRank = -1;
+        _codecRank = -1;
+    }
+    return self;
+}
 @end
 
 // hasVideo/hasAudio come from WHICH LIST the format arrived in, not a
@@ -163,8 +181,13 @@ static NSArray<NSDictionary *> *UYTClientProfiles(void) {
               @"osName": @"PlayStation", @"osVersion": @"12.00"},
 
             // 6 - mobile web. Most likely to need a PO token, hence last.
-            @{@"name": @"MWEB", @"version": iosVersion, @"ua": iosUA,
-              @"make": @"Apple", @"model": UYTIOSModel(),
+            //     MWEB takes a web-style version ("2.YYYYMMDD.xx.xx") and a
+            //     Safari UA; the app's own version made it answer HTTP 400.
+            @{@"name": @"MWEB", @"version": @"2.20250311.03.00",
+              @"ua": [NSString stringWithFormat:
+                  @"Mozilla/5.0 (iPhone; CPU iPhone OS %@ like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+                  [UYTIOSVersion() stringByReplacingOccurrencesOfString:@"." withString:@"_"]],
+              @"make": @"Apple", @"model": @"iPhone",
               @"osName": @"iPhone", @"osVersion": UYTIOSVersion()},
         ];
 
@@ -275,9 +298,12 @@ static NSArray<NSNumber *> *UYTClientOrder(void) {
     NSMutableArray<NSNumber *> *cooling = [NSMutableArray array];
 
     int lastGood = UYTLastGoodClientIndex();
-    if (lastGood >= 0 && lastGood < count) [ready addObject:@(lastGood)];
+    // A last-good client that has since been penalised goes to the cooling
+    // list like any other, instead of being retried first forever.
+    BOOL lastGoodUsable = lastGood >= 0 && lastGood < count && !UYTClientInCooldown(lastGood);
+    if (lastGoodUsable) [ready addObject:@(lastGood)];
     for (NSInteger i = 0; i < count; i++) {
-        if (i == lastGood) continue;
+        if (lastGoodUsable && i == lastGood) continue;
         if (UYTClientInCooldown((int)i)) [cooling addObject:@(i)];
         else [ready addObject:@(i)];
     }
@@ -387,20 +413,26 @@ static NSArray<NSNumber *> *UYTClientOrder(void) {
             NSMutableArray *out = [NSMutableArray array];
             NSMutableArray<NSDictionary *> *ciphered = [NSMutableArray array];
             NSMutableArray<NSNumber *> *cipheredIsMuxed = [NSMutableArray array];
-            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if (json) {
-                NSArray *streams = json[@"streamingData"][@"adaptiveFormats"];
-                NSArray *muxed = json[@"streamingData"][@"formats"];
-                NSArray *lists[2] = {streams ?: @[], muxed ?: @[]};
+            id jsonObj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSDictionary *json = [jsonObj isKindOfClass:[NSDictionary class]] ? jsonObj : nil;
+            id streamingData = json[@"streamingData"];
+            if ([streamingData isKindOfClass:[NSDictionary class]]) {
+                id streams = ((NSDictionary *)streamingData)[@"adaptiveFormats"];
+                id muxed = ((NSDictionary *)streamingData)[@"formats"];
+                NSArray *lists[2] = {
+                    [streams isKindOfClass:[NSArray class]] ? streams : @[],
+                    [muxed isKindOfClass:[NSArray class]] ? muxed : @[]
+                };
                 for (int li = 0; li < 2; li++) {
                     for (NSDictionary *f in lists[li]) {
+                        if (![f isKindOfClass:[NSDictionary class]]) continue;
                         NSString *u = f[@"url"];
-                        if (u) {
+                        if ([u isKindOfClass:[NSString class]] && u.length) {
                             [out addObject:UYTStreamFormatFromDict(f, u, li == 1)];
                             continue;
                         }
                         NSString *cipher = f[@"signatureCipher"] ?: f[@"cipher"];
-                        if (cipher) {
+                        if ([cipher isKindOfClass:[NSString class]] && cipher.length) {
                             [ciphered addObject:f];
                             [cipheredIsMuxed addObject:@(li == 1)];
                         }
@@ -946,6 +978,39 @@ static void UYTClearResolvedURLsForVideo(NSString *vid) {
     }
 }
 
+// Is this googlevideo URL an audio-only stream? Checks the mime= query value
+// first, then falls back to the well-known audio itags.
+static BOOL UYTURLLooksAudio(NSURL *url) {
+    if (!url) return NO;
+    @try {
+        NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+        for (NSURLQueryItem *q in comps.queryItems ?: @[]) {
+            if ([q.name isEqualToString:@"mime"] && q.value.length) {
+                return [q.value.lowercaseString hasPrefix:@"audio"];
+            }
+        }
+    } @catch (NSException *e) {}
+    static NSSet<NSString *> *audioItags = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        audioItags = [NSSet setWithArray:@[@"139", @"140", @"141", @"171", @"172", @"249", @"250",
+                                           @"251", @"256", @"258", @"327", @"338", @"599", @"600"]];
+    });
+    NSString *itag = UYTURLItag(url);
+    return itag.length && [audioItags containsObject:itag];
+}
+
+// uYou names the two legs "<videoID>_Audio" / "<videoID>_Video". Match the
+// suffix of the leg name (ignoring any extension) so a video ID that happens to
+// contain "Audio"/"Video" cannot flip the leg. Returns -1 when undecided.
+static NSInteger UYTLegFromName(NSString *name) {
+    if (!name.length) return -1;
+    NSString *stem = [[name lastPathComponent] stringByDeletingPathExtension];
+    if ([stem hasSuffix:@"_Video"]) return 0;
+    if ([stem hasSuffix:@"_Audio"]) return 1;
+    return -1;
+}
+
 // Where uYou's own bytes land (or fail): AF reports every task outcome here.
 // Without this the tweak could not tell "task failed" from "task still going".
 %hook AFURLSessionManagerTaskDelegate
@@ -992,6 +1057,10 @@ static void UYTClearResolvedURLsForVideo(NSString *vid) {
             }
         }
     } @catch (NSException *e) {}
+    // Network drop / timeout on a download: keep it away from uYou (which
+    // would mark the item failed) and restart the item instead - the bytes
+    // already fetched are replayed from UYTResumable's cache.
+    if (UYTResumableHandleTaskCompletion(task, error)) return;
     %orig;
 }
 %end
@@ -1032,20 +1101,23 @@ static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
                        ? (NSString *)downloadID : [downloadID description] ?: @"";
         NSString *path = [filePath respondsToSelector:@selector(hasSuffix:)]
                        ? (NSString *)filePath : [filePath description] ?: @"";
-        // uYou names its two legs …_Audio / …_Video. Check the suffix first so a
-        // title or path fragment containing "Video" cannot misattribute the leg.
-        if ([base hasSuffix:@"_Audio"]) {
-            audioLeg = YES;
-        } else if ([base hasSuffix:@"_Video"]) {
-            audioLeg = NO;
-        } else if ([base rangeOfString:@"Audio"].location != NSNotFound) {
-            audioLeg = YES;
-        } else if ([base rangeOfString:@"Video"].location != NSNotFound) {
-            audioLeg = NO;
-        } else if ([path hasSuffix:@"_Audio"] || [path rangeOfString:@"_Audio"].location != NSNotFound) {
-            audioLeg = YES;
-        } else if ([path hasSuffix:@"_Video"] || [path rangeOfString:@"_Video"].location != NSNotFound) {
-            audioLeg = NO;
+        NSInteger leg = UYTLegFromName(base);
+        if (leg < 0) leg = UYTLegFromName(path);
+        if (leg >= 0) {
+            audioLeg = (leg == 1);
+        } else {
+            // Legacy substring probe, with the video ID stripped first so an ID
+            // like "...Video..." cannot decide the leg.
+            NSString *vidStr = [videoID description] ?: @"";
+            NSString *b = vidStr.length ? [base stringByReplacingOccurrencesOfString:vidStr withString:@""] : base;
+            NSString *p = vidStr.length ? [path stringByReplacingOccurrencesOfString:vidStr withString:@""] : path;
+            if ([b rangeOfString:@"Video"].location != NSNotFound ||
+                [p rangeOfString:@"Video"].location != NSNotFound) {
+                audioLeg = NO;
+            } else if ([b rangeOfString:@"Audio"].location != NSNotFound ||
+                       [p rangeOfString:@"Audio"].location != NSNotFound) {
+                audioLeg = YES;
+            }
         }
 
         // uYouItem derives its own tmpAudioPath/cachedAudioPath (…_Audio.webm)
@@ -1100,6 +1172,15 @@ static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
     }
 
     if (isAudioLeg || audioOnly) {
+        // The innertube refresh is async and frequently loses the race with
+        // uYou's own setRemoteURL:. uYou's URL is fine for this leg as long
+        // as it really is an audio stream, so only refuse muxed/video URLs.
+        if (UYTURLLooksAudio(url)) {
+            UYTDebugInfo(@"[UYTPipeline] %@ %@: no resolved audio yet, keeping uYou's audio URL itag=%@",
+                         isAudioLeg ? @"audio leg" : @"audio-only request", vid, UYTURLItag(url));
+            %orig;
+            return;
+        }
         // The resolved store can be empty for a moment while the refresh task is
         // still running. Refusing here produced a 0-byte audio leg (#1030), so
         // trust uYou's URL as the last resort instead. If it is muxed, the ffmpeg
@@ -1118,6 +1199,8 @@ static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
     @try {
         NSURL *remote = nil;
         @try { remote = [self valueForKey:@"remoteURL"]; } @catch (NSException *e) {}
+        // Make the URL known to the resumable layer before the task exists.
+        UYTResumableRegisterDownloadURL(self.videoID, [remote isKindOfClass:[NSURL class]] ? remote : nil);
         UYTDebugInfo(@"[UYTPipeline] createDownloadTask vid=%@ itag=%@ host=%@ file=%@ cached=%@",
                      self.videoID ?: @"(nil)", UYTURLItag(remote),
                      remote ? remote.host : @"(nil)",
@@ -1129,6 +1212,7 @@ static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
     @try {
         id task = nil;
         @try { task = [self valueForKey:@"downloadTask"]; } @catch (NSException *e) {}
+        if ([task isKindOfClass:[NSURLSessionTask class]]) UYTResumableTrackTask(self, task);
         UYTDebugInfo(@"[UYTPipeline] createDownloadTask %@ status=%@ error=%@",
                      task ? @"started" : @"NO TASK",
                      [self valueForKey:@"status"], [self valueForKey:@"error"]);

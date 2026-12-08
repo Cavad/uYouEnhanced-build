@@ -170,6 +170,21 @@ static NSArray<NSString *> *UYTLocateNFunction(NSString *js) {
 
 #pragma mark - UYTSigDecipher
 
+// Since late 2025 YouTube's player.js is control-flow obfuscated (global string
+// tables, `G[f^8197]`-style lookups) and none of the extraction patterns above
+// match any more (checked against player 4478f82b, 2026-12-08). Without a
+// negative cache every ciphered response re-downloaded the ~700 KB watch page
+// and the ~1.6 MB player.js only to fail again, stalling client rotation.
+// Remember the failing player version (on disk, per version) and skip the
+// whole attempt for a while.
+static NSTimeInterval gUYTSigUnsupportedUntil = 0;
+static const NSTimeInterval kUYTSigRetryAfter = 6 * 60 * 60;
+
+static NSError *UYTSigUnsupportedError(NSString *version) {
+    return [NSError errorWithDomain:@"UYTSigDecipher" code:5 userInfo:@{
+        NSLocalizedDescriptionKey: [NSString stringWithFormat:@"player.js %@ is not supported by the signature decoder", version ?: @"(current)"]}];
+}
+
 @implementation UYTSigDecipher
 
 + (NSString *)cacheDirectory {
@@ -188,6 +203,10 @@ static NSArray<NSString *> *UYTLocateNFunction(NSString *js) {
 
 + (void)playerContextForVideoID:(NSString *)videoID
                       completion:(void (^)(UYTPlayerJSContext * _Nullable, NSError * _Nullable))completion {
+    if ([NSDate date].timeIntervalSince1970 < gUYTSigUnsupportedUntil) {
+        completion(nil, UYTSigUnsupportedError(nil));
+        return;
+    }
     NSURL *watchURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://www.youtube.com/watch?v=%@&bpctr=9999999999&has_verified=1", videoID]];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:watchURL];
     [req setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15" forHTTPHeaderField:@"User-Agent"];
@@ -200,6 +219,12 @@ static NSArray<NSString *> *UYTLocateNFunction(NSString *js) {
             return;
         }
         NSString *html = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!html.length) {
+            // -firstMatchInString: throws on nil, inside a URLSession callback
+            // with no @try around it - that was a crash, not a failed decipher.
+            completion(nil, [NSError errorWithDomain:@"UYTSigDecipher" code:3 userInfo:@{NSLocalizedDescriptionKey: @"watch page not UTF-8 / empty"}]);
+            return;
+        }
         NSRegularExpression *jsUrlRe = [NSRegularExpression regularExpressionWithPattern:@"\"jsUrl\"\\s*:\\s*\"([^\"]+)\"" options:0 error:nil];
         NSTextCheckingResult *m = [jsUrlRe firstMatchInString:html options:0 range:NSMakeRange(0, html.length)];
         if (!m) {
@@ -211,10 +236,17 @@ static NSArray<NSString *> *UYTLocateNFunction(NSString *js) {
         jsPath = [jsPath stringByReplacingOccurrencesOfString:@"\\/" withString:@"/"];
         NSString *version = [self playerJSVersionFromPath:jsPath];
         NSString *cachePath = version ? [[self cacheDirectory] stringByAppendingPathComponent:[version stringByAppendingPathExtension:@"json"]] : nil;
+        NSString *unsupportedPath = version ? [[self cacheDirectory] stringByAppendingPathComponent:[version stringByAppendingPathExtension:@"unsupported"]] : nil;
+        if (unsupportedPath && [[NSFileManager defaultManager] fileExistsAtPath:unsupportedPath]) {
+            gUYTSigUnsupportedUntil = [NSDate date].timeIntervalSince1970 + kUYTSigRetryAfter;
+            completion(nil, UYTSigUnsupportedError(version));
+            return;
+        }
 
         if (cachePath && [[NSFileManager defaultManager] fileExistsAtPath:cachePath]) {
-            NSDictionary *cached = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:cachePath] options:0 error:nil];
-            UYTPlayerJSContext *player = [self playerFromCachedDictionary:cached];
+            NSData *cachedData = [NSData dataWithContentsOfFile:cachePath];
+            id cached = cachedData ? [NSJSONSerialization JSONObjectWithData:cachedData options:0 error:nil] : nil;
+            UYTPlayerJSContext *player = [cached isKindOfClass:[NSDictionary class]] ? [self playerFromCachedDictionary:cached] : nil;
             if (player) {
                 HBLogInfo(@"[YTSigDecipher] using cached player.js functions (version %@)", version);
                 completion(player, nil);
@@ -232,9 +264,15 @@ static NSArray<NSString *> *UYTLocateNFunction(NSString *js) {
                 return;
             }
             NSString *js = [[NSString alloc] initWithData:jsData encoding:NSUTF8StringEncoding];
+            if (!js.length) {
+                completion(nil, [NSError errorWithDomain:@"UYTSigDecipher" code:4 userInfo:@{NSLocalizedDescriptionKey: @"player.js not UTF-8 / empty"}]);
+                return;
+            }
             NSArray<NSString *> *sig = UYTLocateSigFunction(js);
             if (!sig) {
                 HBLogWarn(@"[YTSigDecipher] could not locate signature function in player.js (version %@)", version);
+                gUYTSigUnsupportedUntil = [NSDate date].timeIntervalSince1970 + kUYTSigRetryAfter;
+                if (unsupportedPath) [[NSData data] writeToFile:unsupportedPath atomically:YES];
                 completion(nil, [NSError errorWithDomain:@"UYTSigDecipher" code:2 userInfo:@{NSLocalizedDescriptionKey: @"sig function not found"}]);
                 return;
             }

@@ -68,7 +68,7 @@ static BOOL UYTDownloadsDBInsertAtPath(NSString *dbPath,
         [NSString stringWithFormat:@"%llu", size],
         [NSString stringWithFormat:@"%.0f", duration],
         type ?: @"0",
-        path,
+        path ?: @"",   // a nil element would throw while building the array
         @"",
         timestamp,
     ];
@@ -96,7 +96,7 @@ BOOL UYTDownloadsDBInsertCompleted(NSString *rowID,
                                    NSTimeInterval duration,
                                    NSString *type,
                                    NSString *path) {
-    if (!videoID.length) return NO;
+    if (!videoID.length || !path.length) return NO;
     return UYTDownloadsDBInsertAtPath(UYTDownloadsDBPath(), rowID, videoID, title, channel, channelURL,
                                       qualityLabel, typeAndQuality, size, duration, type, path);
 }

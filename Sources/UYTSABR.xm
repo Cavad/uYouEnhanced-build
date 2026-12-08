@@ -171,7 +171,7 @@ static BOOL SABRIterateTopLevel(NSData *data, BOOL (^handler)(uint64_t field, in
         NSUInteger payloadStart = pos, payloadLen = 0;
         if (wire == kProtoWireVarint) { uint64_t v; NSUInteger c = SABRReadProtoVarint(b, len, pos, &v); if (!c) return NO; payloadLen = c; pos += c; }
         else if (wire == kProtoWire64Bit) { if (pos + 8 > len) return NO; payloadLen = 8; pos += 8; }
-        else if (wire == kProtoWireLengthDelimited) { uint64_t l; NSUInteger c = SABRReadProtoVarint(b, len, pos, &l); if (!c || pos + c + l > len) return NO; payloadStart = pos + c; payloadLen = (NSUInteger)l; pos += c + l; }
+        else if (wire == kProtoWireLengthDelimited) { uint64_t l; NSUInteger c = SABRReadProtoVarint(b, len, pos, &l); if (!c || l > (uint64_t)(len - pos - c)) return NO; payloadStart = pos + c; payloadLen = (NSUInteger)l; pos += c + l; }
         else if (wire == kProtoWire32Bit) { if (pos + 4 > len) return NO; payloadLen = 4; pos += 4; }
         else return NO;
         if (handler && !handler(field, wire, fieldStart, pos, payloadStart, payloadLen)) return YES;
@@ -487,7 +487,10 @@ static void SABRIngestResponse(NSData *data, NSDictionary<NSNumber *, YMSABRTrac
             [track.handle writeData:[NSData dataWithBytes:payload + hc length:size - hc]];
             track.bytesWritten += size - hc;
         } else if (type == SABRPartMediaEnd && size > 0) {
-            YMSABRMediaHeader *h = headers[@(payload[0])];
+            // Header ids are UMP varints (as in the MEDIA part), not one byte.
+            uint64_t endHid = 0;
+            if (!SABRReadUMPVarint(payload, size, 0, &endHid)) return;
+            YMSABRMediaHeader *h = headers[@(endHid)];
             YMSABRTrack *track = h ? tracks[@(h.itag)] : nil;
             if (!track || h.isInit) return;
             if (h.sequence <= track.lastSequence) return;
@@ -714,6 +717,13 @@ void UYTSABRFallbackDownloadForVideoID(NSString *videoID,
             });
             return;
         }
+        // The capture is whatever the player streamed LAST. Downloading it
+        // for a different video stored the wrong video under this ID.
+        if (videoID.length && gCapVideoID.length && ![gCapVideoID isEqualToString:videoID]) {
+            NSString *msg = [NSString stringWithFormat:@"SABR capture is for %@, not %@ — play this video first.", gCapVideoID, videoID];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, msg); });
+            return;
+        }
         int videoItag = 0;
         int audioItag = 0;
         int videoCandidates[] = {137, 136, 135, 134, 133, 160, 0};
@@ -757,6 +767,15 @@ void UYTSABRFallbackDownloadForVideoID(NSString *videoID,
                     NSUInteger idx = 2;
                     while ([[NSFileManager defaultManager] fileExistsAtPath:outPath]) {
                         outPath = [outDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ %lu.mp4", safeTitle, (unsigned long)idx++]];
+                    }
+                    // Stage the audio leg under its canonical name too, so
+                    // uYou's audio leg (UYTAudioOnlyURL) picks it up instead of
+                    // re-downloading - needed when the remux below fails.
+                    NSString *canonAudio = [outDir stringByAppendingPathComponent:
+                                            [NSString stringWithFormat:@"%@.m4a", videoID]];
+                    if ([[NSFileManager defaultManager] fileExistsAtPath:audioURL.path]) {
+                        [[NSFileManager defaultManager] removeItemAtPath:canonAudio error:nil];
+                        [[NSFileManager defaultManager] copyItemAtPath:audioURL.path toPath:canonAudio error:nil];
                     }
                     BOOL muxed = NO;
                     @try {

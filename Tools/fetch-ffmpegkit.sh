@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # FFmpegKitNext iOS frameworks builder for uYouEnhanced.
 #
-# Optional: the repo already ships prebuilt frameworks in Vendor/, and
-# tools/stage-ffmpeg.sh will use those as-is. Run this only if you want to
-# rebuild ffmpeg from source (takes 30-90 minutes on an Apple silicon Mac).
+# Required for working downloads: the repo does NOT ship prebuilt frameworks
+# (there is no Vendor/ directory), so without this build Tools/stage-ffmpeg.sh
+# stages nothing and webm audio/video cannot be converted or remuxed.
+# CI runs it when the "build_ffmpeg" input is on (the default) and caches the
+# result; the first build takes 30-90 minutes.
 #
 # Ported from YouMod's tools/fetch-ffmpegkit.sh.
 set -euo pipefail
@@ -63,7 +65,7 @@ require_tools() {
   if [[ ${#missing[@]} -gt 0 ]]; then
     printf '\033[31merror:\033[0m missing required build tools:\n' >&2
     printf '  - %s\n' "${missing[@]}" >&2
-    die "install the above, then re-run: bash tools/fetch-ffmpegkit.sh"
+    die "install the above, then re-run: bash Tools/fetch-ffmpegkit.sh"
   fi
 }
 

@@ -49,7 +49,7 @@ if [ -z "$MODULES" ]; then
   warn "SKIPPING ffmpeg staging - the tweak will fall back to YouTube's"
   warn "vendored ffmpeg at runtime and cannot remux on its own."
   warn "In CI this means the fetch-ffmpegkit.sh build step failed."
-  warn "Locally, run: bash tools/fetch-ffmpegkit.sh"
+  warn "Locally, run: bash Tools/fetch-ffmpegkit.sh"
   warn "==============================================================="
   exit 0
 fi

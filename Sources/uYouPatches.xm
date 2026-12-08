@@ -2,6 +2,7 @@
 #import "uYouPatches.h"
 #import "UYTMediaKit.h"
 #import "DownloadPipeline.h"
+#import "UYTFileSize.h"
 #import <AVFoundation/AVFoundation.h>
 #import <objc/message.h>
 
@@ -277,6 +278,47 @@ static void refreshUYouAppearance() {
 // --- Prevent Idle Timer During Downloads (#813) ---
 static BOOL uYouDownloadIsActive = NO;
 static NSInteger uYouActiveDownloadCount = 0;
+static NSTimer *uYouIdleCheckTimer = nil;
+
+// Is anything in uYou's downloading list still working (downloading, waiting
+// for an automatic restart, or converting)? Paused items do not count.
+// Unknown layout -> assume yes, i.e. keep the old behaviour.
+static BOOL UYTAnyDownloadInProgress(void) {
+    @try {
+        Class mgrClass = NSClassFromString(@"DownloadsManager");
+        id mgr = [mgrClass respondsToSelector:@selector(sharedInstance)]
+            ? ((id (*)(id, SEL))objc_msgSend)(mgrClass, @selector(sharedInstance)) : nil;
+        if (!mgr) return YES;
+        for (NSString *k in @[@"downloadItemsArray", @"activeDownloadItems", @"downloadingItems"]) {
+            id list = nil;
+            @try { list = [mgr valueForKey:k]; } @catch (NSException *e) { list = nil; }
+            if (![list isKindOfClass:[NSArray class]]) continue;
+            for (id item in (NSArray *)list) {
+                BOOL paused = NO;
+                @try { paused = [[item valueForKey:@"isPaused"] boolValue]; } @catch (NSException *e) { paused = NO; }
+                if (!paused) return YES;
+            }
+            return NO;
+        }
+    } @catch (NSException *e) {}
+    return YES;
+}
+
+// Before: the idle timer was disabled on the first download and only ever
+// re-enabled when the app went to the background, so the screen never
+// auto-locked again. Now it is re-enabled once nothing is left to do.
+static void UYTArmIdleTimerCheck(void) {
+    if (uYouIdleCheckTimer) return;
+    uYouIdleCheckTimer = [NSTimer scheduledTimerWithTimeInterval:20.0 repeats:YES block:^(NSTimer *timer) {
+        if (UYTAnyDownloadInProgress()) return;
+        [timer invalidate];
+        uYouIdleCheckTimer = nil;
+        uYouDownloadIsActive = NO;
+        uYouActiveDownloadCount = 0;
+        [[UIApplication sharedApplication] setIdleTimerDisabled:NO];
+        UYTPatchInfo(@"[uYouPatches] downloads finished - screen auto-lock re-enabled");
+    }];
+}
 
 // --- WebM Audio Format Fix (#771, #465, #814) ---
 static BOOL uYouConvertWebmAudioToM4a(NSString *webmPath, NSString *m4aPath) {
@@ -395,6 +437,18 @@ static BOOL UYTUsableFinalFile(NSString *path) {
     return !UYTFileLooksLikeWebm(path);
 }
 
+// Where a pre-muxed mp4 for a video may already sit: Documents/Downloaded is
+// what the SABR fallback (UYTSABR.xm) and the resolver (DownloadPipeline.xm)
+// use; Documents/uYouDownloads is the move-rescue folder below.
+static NSArray<NSString *> *UYTMuxedCandidatesForVideoID(NSString *vid) {
+    if (!vid.length) return @[];
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
+    NSString *name = [NSString stringWithFormat:@"%@.mp4", vid];
+    return @[[[docs stringByAppendingPathComponent:@"uYou/Downloaded"] stringByAppendingPathComponent:name],
+             [[docs stringByAppendingPathComponent:@"Downloaded"] stringByAppendingPathComponent:name],
+             [[docs stringByAppendingPathComponent:@"uYouDownloads"] stringByAppendingPathComponent:name]];
+}
+
 // Finish the download gracefully instead of hanging. Prefers our pipeline's
 // muxed mp4 (video+audio) when available; otherwise falls back to uYou's
 // cached video-only stream.
@@ -416,16 +470,9 @@ static void UYTFallbackToVideoOnly(id item) {
         // 1) Preferred: a completed pipeline file. uYou and our pipeline use
         // different folders across versions, so check every known location.
         if (vid.length) {
-            NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
-            NSArray<NSString *> *relativeCandidates = @[
-                [NSString stringWithFormat:@"uYou/Downloaded/%@.mp4", vid],
-                [NSString stringWithFormat:@"uYouDownloads/%@.mp4", vid],
-                [NSString stringWithFormat:@"Downloaded/%@.mp4", vid],
-            ];
-            for (NSString *relative in relativeCandidates) {
-                NSString *candidate = [docs stringByAppendingPathComponent:relative];
-                if ([fm fileExistsAtPath:candidate]) {
-                    src = candidate;
+            for (NSString *muxed in UYTMuxedCandidatesForVideoID(vid)) {
+                if (UYTUsableFinalFile(muxed)) {
+                    src = muxed;
                     usedMuxed = YES;
                     break;
                 }
@@ -472,8 +519,26 @@ static void UYTFallbackToVideoOnly(id item) {
     }
 }
 
+// A fixed 30-45s budget fired in the middle of perfectly healthy merges of
+// long/HD videos. Scale the budget with the input size (assume >= ~4 MB/s
+// for a passthrough export), capped at 10 minutes.
+static NSTimeInterval UYTWatchdogBudget(id item, NSTimeInterval base) {
+    unsigned long long bytes = 0;
+    @try {
+        uYouItem *ui = [item valueForKey:@"uYouItem"];
+        for (NSString *p in @[[ui cachedVideoPath] ?: @"",
+                              [ui valueForKey:@"tmpVideoPath"] ?: @"",
+                              [ui valueForKey:@"tmpAudioPath"] ?: @""]) {
+            if ([p isKindOfClass:[NSString class]] && p.length) bytes += UYTSizeOfFile(p);
+        }
+    } @catch (NSException *e) {}
+    NSTimeInterval budget = base + (double)bytes / (4.0 * 1024.0 * 1024.0);
+    return MIN(MAX(budget, base), 600.0);
+}
+
 // AVAssetExportSession silent-hang family (#452/#241/#520/#830/#676).
-static void UYTArmStallWatchdog(id item, NSTimeInterval seconds) {
+static void UYTArmStallWatchdog(id item, NSTimeInterval baseSeconds) {
+    NSTimeInterval seconds = UYTWatchdogBudget(item, baseSeconds);
     __weak id weakItem = item;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -499,39 +564,50 @@ static void UYTArmStallWatchdog(id item, NSTimeInterval seconds) {
 
             UYTPatchWarn(@"[uYouPatches] download stalled >%.0fs - forcing completion", seconds);
 
-            NSMutableArray<NSString *> *candidates = [NSMutableArray array];
             NSString *vid = nil;
             if ([ui respondsToSelector:@selector(videoID)]) vid = [ui valueForKey:@"videoID"];
-            if (vid.length) {
-                NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
-                for (NSString *relative in @[
-                    [NSString stringWithFormat:@"uYou/Downloaded/%@.mp4", vid],
-                    [NSString stringWithFormat:@"uYouDownloads/%@.mp4", vid],
-                    [NSString stringWithFormat:@"Downloaded/%@.mp4", vid],
-                ]) {
-                    [candidates addObject:[docs stringByAppendingPathComponent:relative]];
-                }
-            }
-            // Converted/downloaded audio (skip raw webm - unplayable natively)
-            for (NSString *key in @[@"tmpAudioPath", @"cachedAudioPath"]) {
-                NSString *p = [ui valueForKey:key];
-                if (p.length && ![p.pathExtension.lowercaseString isEqualToString:@"webm"]) [candidates addObject:p];
-            }
+
+            // Video candidates: muxed pipeline output, uYou's cached video, then
+            // the video-only leg of THIS item (…_Video.mp4 already on disk).
+            NSMutableArray<NSString *> *videoCandidates = [NSMutableArray array];
+            [videoCandidates addObjectsFromArray:UYTMuxedCandidatesForVideoID(vid)];
             NSString *cv = [ui cachedVideoPath];
-            if (cv.length) [candidates addObject:cv];
-            // The video-only leg of THIS item (…_Video.mp4 already on disk).
+            if (cv.length) [videoCandidates addObject:cv];
             @try {
                 NSString *itemPath = [strongItem respondsToSelector:@selector(filePath)] ? [strongItem filePath] : nil;
                 if (itemPath.length &&
                     [itemPath.pathExtension.lowercaseString isEqualToString:@"mp4"] &&
                     [itemPath rangeOfString:@"_Video"].location != NSNotFound &&
                     [fm fileExistsAtPath:itemPath]) {
-                    [candidates addObject:itemPath];
+                    [videoCandidates addObject:itemPath];
                 }
             } @catch (NSException *e) {}
 
+            // Audio candidates: converted/downloaded audio (skip raw webm -
+            // unplayable natively).
+            NSMutableArray<NSString *> *audioCandidates = [NSMutableArray array];
+            for (NSString *key in @[@"tmpAudioPath", @"cachedAudioPath"]) {
+                NSString *p = [ui valueForKey:key];
+                if (p.length && ![p.pathExtension.lowercaseString isEqualToString:@"webm"]) [audioCandidates addObject:p];
+            }
+
+            // A video download must never be "completed" with the audio-only
+            // file (the old order put audio first, so a slow merge of a long
+            // video ended up as an .mp4 with no picture). Audio items prefer
+            // audio; video items only fall back to audio as a last resort.
+            NSString *outExt = filePath.pathExtension.lowercaseString;
+            BOOL audioItem = [@[@"m4a", @"mp3", @"aac", @"opus", @"wav"] containsObject:outExt];
+            NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+            if (audioItem) {
+                [candidates addObjectsFromArray:audioCandidates];
+            } else {
+                [candidates addObjectsFromArray:videoCandidates];
+                [candidates addObjectsFromArray:audioCandidates];
+            }
+
             for (NSString *cand in candidates) {
                 if (!UYTUsableFinalFile(cand)) continue;
+                if ([cand.stringByStandardizingPath isEqualToString:filePath.stringByStandardizingPath]) continue;
                 if ([fm fileExistsAtPath:filePath]) [fm removeItemAtPath:filePath error:nil];
                 NSError *err = nil;
                 BOOL ok = [fm moveItemAtPath:cand toPath:filePath error:&err];
@@ -579,6 +655,7 @@ static void UYTArmStallWatchdog(id item, NSTimeInterval seconds) {
             [[UIApplication sharedApplication] setIdleTimerDisabled:YES];
         });
     }
+    dispatch_async(dispatch_get_main_queue(), ^{ UYTArmIdleTimerCheck(); });
 }
 %end
 
@@ -827,22 +904,49 @@ static void UYTArmStallWatchdog(id item, NSTimeInterval seconds) {
 %hook NSFileManager
 - (BOOL)moveItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError **)error {
     BOOL result = %orig;
+    if (result || !error || !*error) return result;
 
-    if (!result && error && *error) {
-        if ([*error code] == NSFileWriteNoPermissionError ||
-            [*error code] == NSFileWriteFileExistsError ||
-            [*error domain] == NSPOSIXErrorDomain) {
+    // This hooks EVERY move in the app. Only rescue downloaded media files:
+    // YouTube's own code relies on moves failing (e.g. "file exists"), and
+    // silently relocating its caches into Documents broke that.
+    static NSSet<NSString *> *mediaExts = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        mediaExts = [NSSet setWithArray:@[@"mp4", @"m4a", @"webm", @"mp3", @"mov", @"m4v", @"aac", @"opus"]];
+    });
+    if (![mediaExts containsObject:dstPath.pathExtension.lowercaseString]) return result;
 
-            NSString *docsDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
-            NSString *fallbackName = [dstPath lastPathComponent];
-            NSString *fallbackPath = [docsDir stringByAppendingPathComponent:@"uYouDownloads"];
-            fallbackPath = [fallbackPath stringByAppendingPathComponent:fallbackName];
+    // The fallback move below re-enters this hook. Without a guard, a fallback
+    // destination that already existed failed again with "file exists" and
+    // recursed until the stack overflowed.
+    NSMutableDictionary *tls = [[NSThread currentThread] threadDictionary];
+    if ([tls[@"uYouMoveFallbackActive"] boolValue]) return result;
 
-            [[NSFileManager defaultManager] createDirectoryAtPath:[fallbackPath stringByDeletingLastPathComponent]
-                                   withIntermediateDirectories:YES
-                                                    attributes:nil
-                                                         error:nil];
+    NSError *origError = *error;
+    if (origError.code == NSFileWriteNoPermissionError ||
+        origError.code == NSFileWriteFileExistsError ||
+        [origError.domain isEqualToString:NSPOSIXErrorDomain]) {
 
+        NSString *docsDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
+        NSString *fallbackDir = [docsDir stringByAppendingPathComponent:@"uYouDownloads"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:fallbackDir
+                               withIntermediateDirectories:YES
+                                                attributes:nil
+                                                     error:nil];
+        NSString *fallbackName = [dstPath lastPathComponent];
+        NSString *fallbackPath = [fallbackDir stringByAppendingPathComponent:fallbackName];
+        // Never overwrite an earlier rescued file: pick "name 2.ext", "name 3.ext"...
+        NSUInteger n = 2;
+        while ([[NSFileManager defaultManager] fileExistsAtPath:fallbackPath] && n < 1000) {
+            NSString *stem = [fallbackName stringByDeletingPathExtension];
+            NSString *ext = fallbackName.pathExtension;
+            NSString *candidate = [NSString stringWithFormat:@"%@ %lu", stem, (unsigned long)n++];
+            if (ext.length) candidate = [candidate stringByAppendingPathExtension:ext];
+            fallbackPath = [fallbackDir stringByAppendingPathComponent:candidate];
+        }
+
+        tls[@"uYouMoveFallbackActive"] = @YES;
+        @try {
             NSError *fallbackError = nil;
             result = [self moveItemAtPath:srcPath toPath:fallbackPath error:&fallbackError];
             if (result) {
@@ -853,7 +957,10 @@ static void UYTArmStallWatchdog(id item, NSTimeInterval seconds) {
                     UYTPatchInfo(@"[uYouPatches] File copied to Documents fallback: %@", fallbackPath);
                 }
             }
+        } @finally {
+            [tls removeObjectForKey:@"uYouMoveFallbackActive"];
         }
+        if (result) *error = nil;
     }
 
     return result;
@@ -878,6 +985,8 @@ static void UYTArmStallWatchdog(id item, NSTimeInterval seconds) {
         uYouDownloadIsActive = NO;
         uYouActiveDownloadCount = 0;
         dispatch_async(dispatch_get_main_queue(), ^{
+            [uYouIdleCheckTimer invalidate];
+            uYouIdleCheckTimer = nil;
             [[UIApplication sharedApplication] setIdleTimerDisabled:NO];
         });
     }
@@ -893,23 +1002,43 @@ static void UYTArmStallWatchdog(id item, NSTimeInterval seconds) {
 // Persistent playback rate storage
 static float uYouSavedPlaybackRate = 0.0f;
 
+// When the current video was activated. YouTube resets the rate to 1.0 while
+// it brings up a NEW video; that reset must not overwrite the user's speed.
+// A 1.0 outside that window is the user choosing normal speed and must stick
+// (previously 1x could never be selected again: every 1.0 was "repaired").
+static CFAbsoluteTime uYouLastVideoActivation = 0;
+static const CFTimeInterval kUYTVideoSwitchWindow = 3.0;
+
+static BOOL UYTInVideoSwitchWindow(void) {
+    return uYouLastVideoActivation > 0 &&
+           (CFAbsoluteTimeGetCurrent() - uYouLastVideoActivation) < kUYTVideoSwitchWindow;
+}
+
+static void UYTSavePlaybackRate(float rate) {
+    if (rate <= 0.0f) return;
+    uYouSavedPlaybackRate = rate;
+    [[NSUserDefaults standardUserDefaults] setFloat:rate forKey:@"uYouSavedPlaybackRate"];
+}
+
 // --- Prevent Speed Reset During Video Transitions (#681) ---
 %hook YTMainAppVideoPlayerOverlayViewController
 - (void)setPlaybackRate:(CGFloat)rate {
     %orig(rate);
 
-    // Save the rate if user explicitly set it (not a system reset to 1.0)
     if (rate != 1.0f) {
-        uYouSavedPlaybackRate = rate;
-        [[NSUserDefaults standardUserDefaults] setFloat:rate forKey:@"uYouSavedPlaybackRate"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
+        UYTSavePlaybackRate((float)rate);
+    } else if (!UYTInVideoSwitchWindow()) {
+        // Explicit 1x from the speed menu: remember it, so nothing below
+        // re-applies the old speed.
+        UYTSavePlaybackRate(1.0f);
     }
 }
 
 - (CGFloat)currentPlaybackRate {
     CGFloat rate = %orig;
 
-    // Rate 1.0 with a saved non-1.0 rate means the system reset it; re-apply.
+    // Rate 1.0 with a saved non-1.0 rate right after a video switch means the
+    // system reset it; re-apply.
     if (rate == 1.0f && uYouSavedPlaybackRate > 0.0f && uYouSavedPlaybackRate != 1.0f) {
         dispatch_async(dispatch_get_main_queue(), ^{
             @try {
@@ -929,14 +1058,15 @@ static float uYouSavedPlaybackRate = 0.0f;
 - (void)setPlaybackRate:(float)rate {
     %orig(rate);
     if (rate != 1.0f) {
-        uYouSavedPlaybackRate = rate;
-        [[NSUserDefaults standardUserDefaults] setFloat:rate forKey:@"uYouSavedPlaybackRate"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
+        UYTSavePlaybackRate(rate);
+    } else if (!UYTInVideoSwitchWindow()) {
+        UYTSavePlaybackRate(1.0f);
     }
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     %orig(animated);
+    uYouLastVideoActivation = CFAbsoluteTimeGetCurrent();
 
     // Restore saved playback rate when player appears (on next runloop)
     float savedRate = [[NSUserDefaults standardUserDefaults] floatForKey:@"uYouSavedPlaybackRate"];
@@ -955,8 +1085,11 @@ static float uYouSavedPlaybackRate = 0.0f;
 // --- Hook the HAM Player to maintain rate (#681) ---
 %hook HAMPlayerInternal
 - (void)setRate:(float)rate {
-    if (rate == 1.0f && uYouSavedPlaybackRate > 0.0f && uYouSavedPlaybackRate != 1.0f) {
-        // Only block the reset if the player is actively playing (not pausing/resuming)
+    // Only a reset that happens while a new video is coming up is undone; a
+    // 1.0 at any other time is the user's choice (or a pause/resume) and goes
+    // through untouched.
+    if (rate == 1.0f && uYouSavedPlaybackRate > 0.0f && uYouSavedPlaybackRate != 1.0f &&
+        UYTInVideoSwitchWindow()) {
         float currentRate = [self rate];
         if (currentRate > 0.0f && currentRate != 1.0f) {
             %orig(uYouSavedPlaybackRate);
@@ -975,11 +1108,9 @@ static float uYouSavedPlaybackRate = 0.0f;
 %hook YTPlayerViewController
 - (void)varispeedSwitchController:(id)controller didSelectRate:(float)rate {
     %orig;
-    if (rate > 0.0f && rate != 1.0f) {
-        uYouSavedPlaybackRate = rate;
-        [[NSUserDefaults standardUserDefaults] setFloat:rate forKey:@"uYouSavedPlaybackRate"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
-    }
+    // A pick in the speed menu is always deliberate - 1x included, or the
+    // old speed would be re-applied over the user's choice.
+    UYTSavePlaybackRate(rate);
 }
 %end
 %end // gVarispeedPersistence
@@ -990,14 +1121,24 @@ static float uYouSavedPlaybackRate = 0.0f;
 %hook YTPlayerOverlayManager
 - (void)varispeedSwitchController:(id)controller didSelectRate:(float)rate {
     %orig;
-    if (rate > 0.0f && rate != 1.0f) {
-        uYouSavedPlaybackRate = rate;
-        [[NSUserDefaults standardUserDefaults] setFloat:rate forKey:@"uYouSavedPlaybackRate"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
-    }
+    // A pick in the speed menu is always deliberate - 1x included, or the
+    // old speed would be re-applied over the user's choice.
+    UYTSavePlaybackRate(rate);
 }
 %end
 %end // gVarispeedOverlayPersistence
+
+// Autoplay / next-video switches happen inside one player view, so
+// viewDidAppear alone misses them. Registered only if this YouTube build has
+// the callback.
+%group gYouSpeedVideoSwitch
+%hook YTPlayerViewController
+- (void)playbackController:(id)playbackController didActivateVideo:(id)video withPlaybackData:(id)playbackData {
+    uYouLastVideoActivation = CFAbsoluteTimeGetCurrent();
+    %orig;
+}
+%end
+%end
 
 %group gYouFullscreenFixes
 
@@ -1546,6 +1687,9 @@ static void UYUApplyUYouPivotItem(id bar, id renderer) {
         [hamPlayerClass instancesRespondToSelector:@selector(rate)];
     if (speedFixesSafe) {
         %init(gYouSpeedFixes);
+        if ([playerVCClass instancesRespondToSelector:@selector(playbackController:didActivateVideo:withPlaybackData:)]) {
+            %init(gYouSpeedVideoSwitch);
+        }
     } else {
         UYTPatchWarn(@"[uYouPatches] Skipping gYouSpeedFixes: playback-rate selectors missing on this YouTube build");
     }

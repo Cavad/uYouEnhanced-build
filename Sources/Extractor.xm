@@ -14,10 +14,11 @@
         jsonBody = [NSString stringWithFormat:@"{\"context\":{\"client\":{\"hl\":\"en\",\"gl\":\"%@\",\"clientName\":\"MEDIA_CONNECT_FRONTEND\",\"clientVersion\":\"0.1\"}},\"contentCheckOk\":true,\"racyCheckOk\":true,\"videoId\":\"%@\"}", countryCode, videoId];
     }
     if ([clientId isEqual:@"ios"]) {
-        innertubeKey = @"AAIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc";
+        innertubeKey = @"AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc"; // was "AAIza..." (typo, invalid key)
         jsonBody = [NSString stringWithFormat:@"{\"context\":{\"client\":{\"hl\":\"en\",\"gl\":\"%@\",\"clientName\":\"IOS\",\"clientVersion\":\"19.09.3\",\"deviceModel\":\"iPhone14,3\"}},\"contentCheckOk\":true,\"racyCheckOk\":true,\"videoId\":\"%@\"}", countryCode, videoId];
     }
 
+    if (!innertubeKey || !jsonBody) return nil; // unknown clientId
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"https://www.youtube.com/youtubei/v1/player?key=%@&prettyPrint=false", innertubeKey]]];
     [request setHTTPMethod:@"POST"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
@@ -34,7 +35,10 @@
         [NSThread sleepForTimeInterval:0.02];
     }
 
-    return [NSJSONSerialization JSONObjectWithData:requestData options:0 error:nil];
+    // JSONObjectWithData: raises on nil data (network failure / unknown clientId).
+    if (!requestData.length) return nil;
+    id json = [NSJSONSerialization JSONObjectWithData:requestData options:0 error:nil];
+    return [json isKindOfClass:[NSDictionary class]] ? json : nil;
 }
 
 @end

@@ -50,11 +50,29 @@ static NSArray<NSString *> *UYTFFCandidateRoots(void) {
     NSString *bundle = UYTMediaBundlePath();
     if (bundle.length) [roots addObject:bundle];
     // Last resort so a build that never staged our frameworks still works.
-    [roots addObject:@"@executable_path/Frameworks"];
+    // (A literal "@executable_path/..." string is a dyld token, not a real
+    // path: -fileExistsAtPath: never matched it, so resolve it ourselves.)
+    NSString *appFrameworks = [[NSBundle mainBundle] privateFrameworksPath];
+    if (appFrameworks.length) [roots addObject:appFrameworks];
     return roots;
 }
 
+static BOOL UYTFFRootIsAppFrameworks(NSString *root) {
+    NSString *appFrameworks = [[NSBundle mainBundle] privateFrameworksPath];
+    return root.length && appFrameworks.length && [root isEqualToString:appFrameworks];
+}
+
+static void UYTFFProbeOnce(void);
+
+// Downloads run on several threads at once; an unsynchronised probe let a
+// second caller see UYTFFProbed=YES while the backend was still -1 and drop
+// its ffmpeg command as "class missing".
 static void UYTFFProbe(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ UYTFFProbeOnce(); });
+}
+
+static void UYTFFProbeOnce(void) {
     if (UYTFFProbed) return;
     UYTFFProbed = YES;
 
@@ -83,10 +101,14 @@ static void UYTFFProbe(void) {
         }
 
         NSString *facade = UYTFFBinaryPath(root, @"ffmpegkit");
-        if (![fm fileExistsAtPath:facade] ||
-            !dlopen(facade.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL)) {
+        if (![fm fileExistsAtPath:facade]) {
+            [problems addObject:[NSString stringWithFormat:@"%@ (missing ffmpegkit)", root]];
+            continue;
+        }
+        if (!dlopen(facade.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL)) {
+            const char *why = dlerror();
             [problems addObject:[NSString stringWithFormat:@"%@ (dlopen ffmpegkit: %s)",
-                                 root, dlerror() ?: "unknown"]];
+                                 root, why ?: "unknown"]];
             continue;
         }
 
@@ -108,7 +130,7 @@ NSInteger UYTFFActiveBackend(void) {
     if (UYTFFCachedBackend == UYTFFBackendNone) {
         UYTDebugWarn(@"[uYouPatches] ffmpeg unavailable: %@", UYTFFUnavailableReason());
     } else {
-        BOOL ours = ![UYTFFLoadedRoot isEqualToString:@"@executable_path/Frameworks"];
+        BOOL ours = !UYTFFRootIsAppFrameworks(UYTFFLoadedRoot);
         UYTDebugInfo(@"[uYouPatches] ffmpeg backend %ld ready from %@ (%@)",
                      (long)UYTFFCachedBackend, UYTFFLoadedRoot ?: @"?",
                      ours ? @"our bundle" : @"YouTube fallback");
@@ -158,24 +180,36 @@ BOOL UYTFFRun(NSArray<NSString *> *arguments) {
             session = ((id (*)(id, SEL, NSArray *))objc_msgSend)(
                 kitClass, @selector(executeWithArguments:), arguments);
             if (session) {
+                // FFmpegKit(Next) ReturnCode API (apple/src/ReturnCode.h):
+                //   - (int)getValue;  - (BOOL)isValueSuccess;  + (BOOL)isSuccess:(ReturnCode *)
+                // There is NO instance -isSuccess and NO -intValue, so the old
+                // probe never matched and every successful run was reported as
+                // a failure (and its output deleted).
+                id ret = nil;
                 if ([session respondsToSelector:@selector(getReturnCode)]) {
-                    id ret = ((id (*)(id, SEL))objc_msgSend)(session, @selector(getReturnCode));
-                    if ([ret respondsToSelector:@selector(isSuccess)]) {
-                        ok = ((BOOL (*)(id, SEL))objc_msgSend)(ret, @selector(isSuccess));
-                        if ([ret respondsToSelector:@selector(intValue)]) {
-                            rc = (long)[ret intValue];
-                        } else if ([ret respondsToSelector:@selector(getValue)]) {
-                            rc = (long)[(NSNumber *)ret integerValue];
-                        }
+                    ret = ((id (*)(id, SEL))objc_msgSend)(session, @selector(getReturnCode));
+                }
+                if (ret) {
+                    if ([ret respondsToSelector:@selector(getValue)]) {
+                        rc = (long)((int (*)(id, SEL))objc_msgSend)(ret, @selector(getValue));
                     } else if ([ret respondsToSelector:@selector(intValue)]) {
-                        rc = (long)[ret intValue];
+                        rc = (long)((int (*)(id, SEL))objc_msgSend)(ret, @selector(intValue));
+                    }
+                    if ([ret respondsToSelector:@selector(isValueSuccess)]) {
+                        ok = ((BOOL (*)(id, SEL))objc_msgSend)(ret, @selector(isValueSuccess));
+                    } else if ([[ret class] respondsToSelector:@selector(isSuccess:)]) {
+                        ok = ((BOOL (*)(id, SEL, id))objc_msgSend)([ret class], @selector(isSuccess:), ret);
+                    } else if ([ret respondsToSelector:@selector(isSuccess)]) {
+                        ok = ((BOOL (*)(id, SEL))objc_msgSend)(ret, @selector(isSuccess));
+                    } else {
                         ok = (rc == 0);
                     }
                 } else if ([session respondsToSelector:@selector(getState)]) {
-                    NSString *state = [NSString stringWithFormat:@"%@",
-                        ((id (*)(id, SEL))objc_msgSend)(session, @selector(getState))];
-                    ok = [state containsString:@"COMPLETED"];
-                    if (!ok) rc = -2;
+                    // getReturnCode is nil unless the session completed.
+                    // SessionState: Created=0, Running=1, Failed=2, Completed=3.
+                    NSUInteger state = ((NSUInteger (*)(id, SEL))objc_msgSend)(session, @selector(getState));
+                    ok = NO;
+                    rc = (state == 2) ? -2 : -3;
                 }
                 if (!ok && [session respondsToSelector:@selector(getOutput)]) {
                     id output = ((id (*)(id, SEL))objc_msgSend)(session, @selector(getOutput));

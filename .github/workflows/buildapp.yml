@@ -30,7 +30,7 @@ on:
         required: true
         type: string
       decrypted_youtube_url:
-        description: "Direct URL of the decrypted YouTube IPA"
+        description: "Direct URL of the decrypted YouTube IPA, or release:<tag> for an .ipa attached to a (draft) release of this repo"
         default: ""
         required: true
         type: string
@@ -166,7 +166,20 @@ jobs:
       - name: Prepare YouTube iPA
         id: prepare_youtube
         run: |
-          wget "$YOUTUBE_URL" --quiet -O main/YouTube.ipa
+          if [[ "$YOUTUBE_URL" == release:* ]]; then
+            # "release:<tag>": an .ipa attached to a release of this repo. A draft
+            # release is only visible to collaborators, so the input IPA never
+            # becomes public; the workflow token can still read it.
+            TAG="${YOUTUBE_URL#release:}"
+            ASSET_ID="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json"               "https://api.github.com/repos/$GITHUB_REPOSITORY/releases?per_page=100"               | jq -r --arg tag "$TAG" 'map(select(.tag_name == $tag)) | (.[0].assets // [])[] | select(.name | endswith(".ipa")) | .id'               | head -n 1)"
+            if [ -z "$ASSET_ID" ]; then
+              echo "::error::no .ipa asset found on release '$TAG'"
+              exit 1
+            fi
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream"               "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" -o main/YouTube.ipa
+          else
+            wget "$YOUTUBE_URL" --quiet -O main/YouTube.ipa
+          fi
           cd main
           mv YouTube.ipa YouTube.zip
           unzip -q YouTube.zip
@@ -176,19 +189,20 @@ jobs:
 
         env:
           YOUTUBE_URL: ${{ env.URL_YT }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Restore FFmpegKit cache
         id: ffmpeg_cache
         uses: actions/cache/restore@v6
         with:
           path: main/modules/ffmpeg
-          key: ffmpegkit-${{ runner.os }}-${{ runner.arch }}-${{ inputs.ffmpeg_tag }}-${{ hashFiles('main/tools/fetch-ffmpegkit.sh') }}
+          key: ffmpegkit-${{ runner.os }}-${{ runner.arch }}-${{ inputs.ffmpeg_tag }}-${{ hashFiles('main/Tools/fetch-ffmpegkit.sh') }}
 
       - name: Build FFmpegKit from source
         if: ${{ inputs.build_ffmpeg && steps.ffmpeg_cache.outputs.cache-hit != 'true' }}
         run: |
           cd main
-          bash tools/fetch-ffmpegkit.sh
+          bash Tools/fetch-ffmpegkit.sh
         env:
           UYOU_FFMPEG_TAG: ${{ inputs.ffmpeg_tag }}
 
