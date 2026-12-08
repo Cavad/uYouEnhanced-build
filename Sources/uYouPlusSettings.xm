@@ -7,6 +7,7 @@
 #import "AppIconOptionsController.h"
 #import "UYTLog.h"
 #import "UYTResumableDownloads.h"
+#import "UYTDownloadsBackup.h"
 
 // Localized string with an English fallback for keys a language file lacks.
 #define LOC_OR(key, fallback) ({ NSString *_uytKey = (key); NSString *_uytStr = LOC(_uytKey);     (_uytStr.length && ![_uytStr isEqualToString:_uytKey]) ? _uytStr : (fallback); })
@@ -930,6 +931,31 @@ NSString *cacheDescription = [NSString stringWithFormat:@"%@", GetCacheSize()];
         }
     ];
     [sectionItems addObject:downloadConnections];
+
+    // Back up / restore downloads (videos, audio, thumbnails + uYou's library)
+    // to a folder in Files, e.g. before deleting the app.
+    YTSettingsSectionItem *exportDownloads = [%c(YTSettingsSectionItem)
+        itemWithTitle:LOC_OR(@"EXPORT_DOWNLOADS", @"Export videos to folder")
+        titleDescription:LOC_OR(@"EXPORT_DOWNLOADS_DESC", @"Save all downloads and the library to Files (iCloud Drive or On My iPhone) so they survive deleting the app.")
+        accessibilityIdentifier:nil
+        detailTextBlock:nil
+        selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
+            UYTBackupPresentExport((UIViewController *)settingsViewController);
+            return YES;
+        }
+    ];
+    [sectionItems addObject:exportDownloads];
+    YTSettingsSectionItem *importDownloads = [%c(YTSettingsSectionItem)
+        itemWithTitle:LOC_OR(@"IMPORT_DOWNLOADS", @"Import videos from folder")
+        titleDescription:LOC_OR(@"IMPORT_DOWNLOADS_DESC", @"Pick a backup folder made with Export. Missing videos are copied back and added to Downloads; nothing is overwritten.")
+        accessibilityIdentifier:nil
+        detailTextBlock:nil
+        selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
+            UYTBackupPresentImport((UIViewController *)settingsViewController);
+            return YES;
+        }
+    ];
+    [sectionItems addObject:importDownloads];
 
     # pragma mark - Miscellaneous
     SECTION_HEADER(LOC(@"MISCELLANEOUS"));

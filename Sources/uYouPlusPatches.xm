@@ -228,6 +228,22 @@ static BOOL showNativeShareSheet(NSString *serializedShareEntity, UIView *source
 }
 %end
 
+// YouTube 21.49.5 renamed the handler to ...Impl (same selectors and
+// signatures, checked against both binaries). Only one of the two classes
+// exists in any given build, so the other hook is simply not installed.
+%hook YTShareEntityEndpointCommandHandlerImpl
+- (void)executeWithCommand:(YTICommand *)command entry:(id)entry fromView:(UIView *)fromView sender:(id)sender {
+    NSString *desc = [command description];
+    NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"serialized_share_entity: \"([^\"]+)\"" options:0 error:nil];
+    NSTextCheckingResult *match = [regex firstMatchInString:desc options:0 range:NSMakeRange(0, desc.length)];
+    if (!match) return %orig;
+
+    NSString *serializedShareEntity = [desc substringWithRange:[match rangeAtIndex:1]];
+    if (!showNativeShareSheet(serializedShareEntity, fromView))
+        return %orig;
+}
+%end
+
 %end
 
 %group gSideloadingPatches

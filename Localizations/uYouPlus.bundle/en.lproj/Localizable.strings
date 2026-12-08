@@ -370,4 +370,8 @@
 "DOWNLOADS_SECTION" = "Downloads";
 "DOWNLOAD_CONNECTIONS" = "Connections per download";
 "DOWNLOAD_CONNECTIONS_DEFAULT" = "1 (default)";
+"EXPORT_DOWNLOADS" = "Export videos to folder";
+"EXPORT_DOWNLOADS_DESC" = "Save all downloads and the library to Files (iCloud Drive or On My iPhone) so they survive deleting the app.";
+"IMPORT_DOWNLOADS" = "Import videos from folder";
+"IMPORT_DOWNLOADS_DESC" = "Pick a backup folder made with Export. Missing videos are copied back and added to Downloads; nothing is overwritten.";
 "DOWNLOAD_CONNECTIONS_DESC" = "More connections download each video and audio stream in parallel pieces. Faster on good networks; YouTube may slow very high values. Applies to new and resumed downloads.";
