@@ -349,3 +349,8 @@
 "FAILED" = "Failed";
 "NEW_MINIPLAYER_STYLE" = "BigYTMiniPlayer";
 "NEW_MINIPLAYER_STYLE_DESC" = "New mini player bar style";
+
+"DOWNLOADS_SECTION" = "Downloads";
+"DOWNLOAD_CONNECTIONS" = "Connections per download";
+"DOWNLOAD_CONNECTIONS_DEFAULT" = "1 (default)";
+"DOWNLOAD_CONNECTIONS_DESC" = "More connections download each video and audio stream in parallel pieces. Faster on good networks; YouTube may slow very high values. Applies to new and resumed downloads.";

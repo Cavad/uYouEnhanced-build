@@ -44,6 +44,17 @@ static NSError *UYTRDError(UYTRDErrorCode code, NSString *why) {
                            userInfo:@{NSLocalizedDescriptionKey: why ?: @"resumable download error"}];
 }
 
+#pragma mark - Settings
+
+NSString * const UYTResumableConnectionsKey = @"uYouEnhancedDownloadConnections";
+
+NSUInteger UYTResumableConnectionCount(void) {
+    NSInteger n = [[NSUserDefaults standardUserDefaults] integerForKey:UYTResumableConnectionsKey];
+    if (n < 1) n = 1;
+    if (n > 8) n = 8;
+    return (NSUInteger)n;
+}
+
 #pragma mark - Error classification
 
 static BOOL UYTRDIsTransient(NSError *e) {
@@ -318,7 +329,7 @@ static BOOL gUYTRDAllowsConstrained = YES;
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.timeoutIntervalForRequest = 30;      // idle timeout per chunk; retried anyway
         cfg.timeoutIntervalForResource = 24 * 60 * 60;
-        cfg.HTTPMaximumConnectionsPerHost = 4;
+        cfg.HTTPMaximumConnectionsPerHost = 16;   // up to 8 connections per stream, 2 streams per video
         cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
         cfg.URLCache = nil;
         // Honour the same network policy uYou's own session uses.
@@ -393,20 +404,38 @@ static void UYTRDWakeAllLoaders(void) {
 
 #pragma mark - The protocol
 
+// One Range request in flight for a stream. A stream is fetched as up to
+// UYTResumableConnectionCount() of these at once; pieces that finish out of
+// order are kept on disk and recorded in the journal ("pieces") until the
+// contiguous prefix catches up with them.
+@interface UYTRDPiece : NSObject
+@property (nonatomic, assign) unsigned long long start;     // first byte
+@property (nonatomic, assign) unsigned long long end;       // one past the last byte
+@property (nonatomic, assign) unsigned long long received;  // bytes written so far
+@property (nonatomic, assign) NSInteger status;
+@property (nonatomic, assign) BOOL totalMismatch;
+@property (nonatomic, strong) NSURLSessionDataTask *task;
+@end
+@implementation UYTRDPiece
+@end
+
 @interface UYTResumableURLProtocol ()
 @property (nonatomic, strong) NSThread *clientThread;
 @property (nonatomic, copy) NSArray<NSString *> *clientModes;
 @property (nonatomic, strong) dispatch_queue_t work;
 @property (atomic, assign) BOOL stopped;
-@property (atomic, strong) NSURLSessionDataTask *chunkTask;
-@property (atomic, assign) unsigned long long chunkFrom;       // Range start of chunkTask
+@property (atomic, copy) NSArray<NSURLSessionTask *> *taskSnapshot;   // for -stopLoading
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *taskStarts; // @synchronized
 
 // Everything below is only touched on `work`.
 @property (nonatomic, copy) NSString *key;
 @property (nonatomic, strong) NSURL *currentURL;
 @property (nonatomic, strong) NSMutableDictionary *journal;
 @property (nonatomic, strong) NSFileHandle *handle;
-@property (nonatomic, assign) unsigned long long persisted;    // bytes in the .part file
+@property (nonatomic, assign) unsigned long long persisted;    // contiguous bytes from 0 on disk
+@property (nonatomic, strong) NSMutableArray<NSArray<NSNumber *> *> *doneRanges; // [start,end) past `persisted`
+@property (nonatomic, strong) NSMutableArray<UYTRDPiece *> *active;
+@property (nonatomic, assign) NSUInteger connections;
 @property (nonatomic, assign) unsigned long long total;        // full stream length (clen)
 @property (nonatomic, assign) unsigned long long deliverFrom;  // first byte the client asked for
 @property (nonatomic, assign) unsigned long long deliverTo;    // one past the last byte to send
@@ -417,8 +446,7 @@ static void UYTRDWakeAllLoaders(void) {
 @property (nonatomic, assign) BOOL activityCounted;
 @property (nonatomic, assign) BOOL cleanedUp;
 @property (nonatomic, assign) BOOL done;
-@property (nonatomic, assign) NSInteger chunkStatus;
-@property (nonatomic, assign) BOOL chunkTotalMismatch;
+@property (nonatomic, assign) BOOL reresolving;
 @property (nonatomic, strong) NSError *writeError;
 @property (nonatomic, assign) NSUInteger backoffStep;
 @property (nonatomic, assign) NSUInteger reresolves;
@@ -460,7 +488,7 @@ static void UYTRDWakeAllLoaders(void) {
             waitUntilDone:NO modes:self.clientModes ?: @[NSDefaultRunLoopMode]];
 }
 
-// Backpressure for the disk replay: wait (bounded) until the client consumed
+// Backpressure for disk replays: wait (bounded) until the client consumed
 // the block, so a 1 GB .part is not queued into memory at once.
 - (void)deliverAndWait:(NSData *)data {
     if (!data.length) return;
@@ -489,6 +517,11 @@ static void UYTRDWakeAllLoaders(void) {
     self.work = dispatch_queue_create("uyt.resumable.transfer", DISPATCH_QUEUE_SERIAL);
     self.key = UYTRDKeyForURL(self.request.URL);
     self.currentURL = self.request.URL;
+    self.taskStarts = [NSMutableDictionary dictionary];
+    self.taskSnapshot = @[];
+    self.active = [NSMutableArray array];
+    self.doneRanges = [NSMutableArray array];
+    self.connections = UYTResumableConnectionCount();
 
     // A resume (uYou pause -> resume data) asks for "bytes=A-" or "bytes=A-B".
     self.deliverFrom = 0;
@@ -507,13 +540,14 @@ static void UYTRDWakeAllLoaders(void) {
     UYTRDTrackLoader(self, YES);
     UYTRDActivityChanged(YES);
     self.activityCounted = YES;
-    UYTDebugInfo(@"[UYTResumable] start key=%@ range=%@", self.key, range ?: @"(none)");
+    UYTDebugInfo(@"[UYTResumable] start key=%@ range=%@ connections=%lu", self.key, range ?: @"(none)",
+                 (unsigned long)self.connections);
     dispatch_async(self.work, ^{ [self acquireAttempt:0]; });
 }
 
 - (void)stopLoading {
     self.stopped = YES;
-    [self.chunkTask cancel];
+    for (NSURLSessionTask *t in self.taskSnapshot) [t cancel];
     dispatch_async(self.work, ^{ [self cleanup]; });
 }
 
@@ -557,26 +591,37 @@ static void UYTRDWakeAllLoaders(void) {
         return;
     }
 
-    // Only trust what the journal confirmed AND the file still holds; drop
-    // any tail written after the last fsync'ed checkpoint.
+    // Only trust what the journal confirmed AND the file still holds: the
+    // contiguous prefix plus any out-of-order pieces that were fsync'ed.
     unsigned long long fileSize = 0;
     NSError *err = nil;
     if (![self.handle seekToEndReturningOffset:&fileSize error:&err]) fileSize = 0;
+    unsigned long long total = urlClen ? urlClen : jClen;
     unsigned long long confirmed = j[@"bytes"] ? [j[@"bytes"] unsignedLongLongValue] : 0;
     unsigned long long keep = MIN(confirmed, fileSize);
-    unsigned long long total = urlClen ? urlClen : jClen;
     if (keep > total) keep = 0;
-    if (keep != fileSize && ![self.handle truncateAtOffset:keep error:&err]) {
+    self.persisted = keep;
+    self.total = total;
+    [self.doneRanges removeAllObjects];
+    unsigned long long keepEnd = keep;
+    id pieces = j[@"pieces"];
+    if (j[@"bytes"] && [pieces isKindOfClass:[NSArray class]]) {
+        for (id r in (NSArray *)pieces) {
+            if (![r isKindOfClass:[NSArray class]] || [(NSArray *)r count] != 2) continue;
+            unsigned long long s = [((NSArray *)r)[0] unsignedLongLongValue];
+            unsigned long long e = [((NSArray *)r)[1] unsignedLongLongValue];
+            if (s < e && s >= keep && e <= total && e <= fileSize) {
+                [self.doneRanges addObject:@[@(s), @(e)]];
+                keepEnd = MAX(keepEnd, e);
+            }
+        }
+    }
+    [self absorbDoneRanges];
+    if (keepEnd != fileSize && ![self.handle truncateAtOffset:keepEnd error:&err]) {
         [self failWith:UYTRDError(UYTRDErrorDisk, @"cannot trim download cache file")];
         return;
     }
-    if (![self.handle seekToOffset:keep error:&err]) {
-        [self failWith:UYTRDError(UYTRDErrorDisk, @"cannot seek download cache file")];
-        return;
-    }
-    self.persisted = keep;
-    self.checkpointedAt = keep;
-    self.total = total;
+    self.checkpointedAt = self.persisted;
 
     NSDictionary<NSString *, NSString *> *q = UYTRDQuery(self.currentURL);
     j[@"key"] = self.key;
@@ -596,11 +641,11 @@ static void UYTRDWakeAllLoaders(void) {
         [self failWith:UYTRDError(UYTRDErrorSourceChanged, @"stream length unknown")];
         return;
     }
-    UYTDebugInfo(@"[UYTResumable] %@: %llu/%llu bytes already on disk (vid=%@)",
-                 self.key, self.persisted, self.total, vid ?: @"?");
+    UYTDebugInfo(@"[UYTResumable] %@: %llu/%llu bytes contiguous + %lu saved pieces on disk (vid=%@)",
+                 self.key, self.persisted, self.total, (unsigned long)self.doneRanges.count, vid ?: @"?");
     [self respond];
     [self replayFromDisk];
-    [self continueTransfer];
+    [self fillWorkers];
 }
 
 #pragma mark Response + disk replay
@@ -644,11 +689,12 @@ static void UYTRDWakeAllLoaders(void) {
     }];
 }
 
+// Sends [sentUpTo, min(persisted, deliverTo)) to the client from the .part.
 - (void)replayFromDisk {
     unsigned long long end = MIN(self.persisted, self.deliverTo);
     if (self.sentUpTo >= end) return;
     NSFileHandle *reader = [NSFileHandle fileHandleForReadingAtPath:UYTRDPartPath(self.key)];
-    if (!reader) return; // network path below re-fetches; nothing is lost
+    if (!reader) return;
     NSError *err = nil;
     if (![reader seekToOffset:self.sentUpTo error:&err]) { [reader closeAndReturnError:nil]; return; }
     while (!self.stopped && self.sentUpTo < end) {
@@ -663,21 +709,79 @@ static void UYTRDWakeAllLoaders(void) {
     [reader closeAndReturnError:nil];
 }
 
+#pragma mark Piece bookkeeping
+
+// Pull finished out-of-order pieces into the contiguous prefix.
+- (void)absorbDoneRanges {
+    [self.doneRanges sortUsingComparator:^NSComparisonResult(NSArray<NSNumber *> *a, NSArray<NSNumber *> *b) {
+        return [a[0] compare:b[0]];
+    }];
+    while (self.doneRanges.count) {
+        NSArray<NSNumber *> *r = self.doneRanges.firstObject;
+        unsigned long long s = r[0].unsignedLongLongValue, e = r[1].unsignedLongLongValue;
+        if (s > self.persisted) break;
+        if (e > self.persisted) self.persisted = e;
+        [self.doneRanges removeObjectAtIndex:0];
+    }
+}
+
+// The first byte range from `persisted` on that is neither saved nor being
+// fetched, capped at one chunk.
+- (BOOL)nextGapStart:(unsigned long long *)outStart end:(unsigned long long *)outEnd {
+    unsigned long long limit = self.deliverTo;
+    NSMutableArray<NSArray<NSNumber *> *> *covered = [self.doneRanges mutableCopy];
+    for (UYTRDPiece *p in self.active) [covered addObject:@[@(p.start), @(p.end)]];
+    [covered sortUsingComparator:^NSComparisonResult(NSArray<NSNumber *> *a, NSArray<NSNumber *> *b) {
+        return [a[0] compare:b[0]];
+    }];
+    unsigned long long cur = self.persisted;
+    for (NSArray<NSNumber *> *r in covered) {
+        unsigned long long s = r[0].unsignedLongLongValue, e = r[1].unsignedLongLongValue;
+        if (e <= cur) continue;
+        if (s > cur) break;
+        cur = e;
+    }
+    if (cur >= limit) return NO;
+    unsigned long long gapEnd = limit;
+    for (NSArray<NSNumber *> *r in covered) {
+        unsigned long long s = r[0].unsignedLongLongValue;
+        if (s > cur) { gapEnd = MIN(gapEnd, s); break; }
+    }
+    *outStart = cur;
+    *outEnd = MIN(cur + kUYTRDChunkSize, gapEnd);
+    return YES;
+}
+
+- (UYTRDPiece *)pieceForTask:(NSURLSessionTask *)task {
+    for (UYTRDPiece *p in self.active) if (p.task == task) return p;
+    return nil;
+}
+
+- (void)refreshTaskSnapshot {
+    NSMutableArray<NSURLSessionTask *> *tasks = [NSMutableArray arrayWithCapacity:self.active.count];
+    for (UYTRDPiece *p in self.active) if (p.task) [tasks addObject:p.task];
+    self.taskSnapshot = tasks;
+}
+
 #pragma mark Network transfer
 
-- (void)continueTransfer {
+// Keep up to `connections` Range requests running; finish once everything the
+// client asked for is contiguous on disk.
+- (void)fillWorkers {
     if (self.stopped) { [self cleanup]; return; }
-    if (self.done) return;
-    if (self.persisted >= self.deliverTo) {
-        // Bytes past what this client wants are not needed for it; but a full
-        // download always asks for everything, so this is the normal finish.
-        if (self.sentUpTo < self.deliverTo) [self replayFromDisk];
-        [self complete];
-        return;
+    if (self.done || self.pendingRetry || self.reresolving) return;
+    while (self.active.count < self.connections) {
+        unsigned long long s = 0, e = 0;
+        if (![self nextGapStart:&s end:&e]) break;
+        [self startPieceFrom:s to:e];
     }
-    if (self.sentUpTo < self.persisted && self.sentUpTo < self.deliverTo) [self replayFromDisk];
+    if (self.active.count == 0 && self.persisted >= self.deliverTo) {
+        [self replayFromDisk];
+        [self complete];
+    }
+}
 
-    unsigned long long end = MIN(self.persisted + kUYTRDChunkSize, self.total) - 1;
+- (void)startPieceFrom:(unsigned long long)start to:(unsigned long long)end {
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:self.currentURL
                                                      cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
                                                  timeoutInterval:30];
@@ -686,14 +790,17 @@ static void UYTRDWakeAllLoaders(void) {
         if ([lk isEqualToString:@"range"] || [lk hasPrefix:@"if-"] || [lk isEqualToString:@"accept-encoding"]) return;
         [r setValue:v forHTTPHeaderField:k];
     }];
-    [r setValue:[NSString stringWithFormat:@"bytes=%llu-%llu", self.persisted, end] forHTTPHeaderField:@"Range"];
+    [r setValue:[NSString stringWithFormat:@"bytes=%llu-%llu", start, end - 1] forHTTPHeaderField:@"Range"];
     [r setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
-    self.chunkStatus = 0;
-    self.chunkTotalMismatch = NO;
-    self.writeError = nil;
-    self.chunkFrom = self.persisted;
+
+    UYTRDPiece *p = [UYTRDPiece new];
+    p.start = start;
+    p.end = end;
     NSURLSessionDataTask *t = [[UYTRDRouter shared] taskWithRequest:r owner:self];
-    self.chunkTask = t;
+    p.task = t;
+    @synchronized (self.taskStarts) { self.taskStarts[@(t.taskIdentifier)] = @(start); }
+    [self.active addObject:p];
+    [self refreshTaskSnapshot];
     [t resume];
 }
 
@@ -711,71 +818,102 @@ static void UYTRDWakeAllLoaders(void) {
             }
         }
     }
+    unsigned long long start = 0;
+    @synchronized (self.taskStarts) { start = [self.taskStarts[@(task.taskIdentifier)] unsignedLongLongValue]; }
     dispatch_async(self.work, ^{
-        if (task != self.chunkTask) return;
-        self.chunkStatus = st;
-        self.chunkTotalMismatch = totalMismatch;
+        UYTRDPiece *p = [self pieceForTask:task];
+        if (!p) return;
+        p.status = st;
+        p.totalMismatch = totalMismatch;
     });
-    // 200 is only acceptable when we asked from byte 0 (server ignored Range
-    // but sends the whole file from the start, which is what we need).
-    BOOL ok = (st == 206 && !totalMismatch) || (st == 200 && self.chunkFrom == 0);
+    // 200 is only usable for a piece that starts at byte 0 (the server ignored
+    // Range and sends the file from the start; we stop once the piece is full).
+    BOOL ok = (st == 206 && !totalMismatch) || (st == 200 && start == 0);
     return ok ? NSURLSessionResponseAllow : NSURLSessionResponseCancel;
 }
 
 - (void)uyt_chunkTask:(NSURLSessionTask *)task didReceiveData:(NSData *)data {
     dispatch_async(self.work, ^{
-        if (task != self.chunkTask || self.stopped || self.writeError || self.done) return;
-        if (self.persisted >= self.total) return;
-        unsigned long long room = self.total - self.persisted;
+        if (self.stopped || self.cleanedUp || self.writeError || self.done) return;
+        UYTRDPiece *p = [self pieceForTask:task];
+        if (!p) return;
+        unsigned long long offset = p.start + p.received;
+        if (offset >= p.end) { [task cancel]; return; }
+        unsigned long long room = p.end - offset;
         NSData *d = (unsigned long long)data.length > room
             ? [data subdataWithRange:NSMakeRange(0, (NSUInteger)room)] : data;
         NSError *err = nil;
-        if (![self.handle writeData:d error:&err]) {
+        if (![self.handle seekToOffset:offset error:&err] || ![self.handle writeData:d error:&err]) {
             self.writeError = err ?: UYTRDError(UYTRDErrorDisk, @"write failed");
-            [task cancel];
+            for (UYTRDPiece *other in self.active) [other.task cancel];
             return;
         }
-        unsigned long long off = self.persisted;
-        self.persisted += d.length;
+        p.received += d.length;
         self.backoffStep = 0;
         self.reresolves = 0;
         self.hardFailures = 0;
 
-        unsigned long long sendEnd = MIN(self.persisted, self.deliverTo);
-        if (sendEnd > self.sentUpTo) {
-            unsigned long long from = MAX(off, self.sentUpTo);
-            NSData *out = d;
-            if (from != off || sendEnd != self.persisted) {
-                out = [d subdataWithRange:NSMakeRange((NSUInteger)(from - off), (NSUInteger)(sendEnd - from))];
+        // The piece that continues the contiguous prefix streams straight to
+        // the client; other pieces are only written and replayed later.
+        if (offset == self.persisted) {
+            self.persisted += d.length;
+            unsigned long long sendEnd = MIN(self.persisted, self.deliverTo);
+            if (sendEnd > self.sentUpTo) {
+                unsigned long long from = MAX(offset, self.sentUpTo);
+                NSData *out = d;
+                if (from != offset || sendEnd != self.persisted) {
+                    out = [d subdataWithRange:NSMakeRange((NSUInteger)(from - offset), (NSUInteger)(sendEnd - from))];
+                }
+                [self deliver:out];
+                self.sentUpTo = sendEnd;
             }
-            [self deliver:out];
-            self.sentUpTo = sendEnd;
+            if (self.persisted - self.checkpointedAt >= kUYTRDCheckpointBytes) [self checkpoint];
         }
-        if (self.persisted - self.checkpointedAt >= kUYTRDCheckpointBytes) [self checkpoint];
+        if (p.received >= p.end - p.start) [task cancel];   // full; a 200 would keep sending
     });
 }
 
 - (void)uyt_chunkTask:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     dispatch_async(self.work, ^{
-        if (task != self.chunkTask) return;
-        self.chunkTask = nil;
+        UYTRDPiece *p = [self pieceForTask:task];
+        @synchronized (self.taskStarts) { [self.taskStarts removeObjectForKey:@(task.taskIdentifier)]; }
+        if (!p) return;
+        [self.active removeObject:p];
+        [self refreshTaskSnapshot];
         if (self.stopped) { [self cleanup]; return; }
-        [self checkpoint];
+        if (self.done || self.cleanedUp) return;
 
         if (self.writeError) {
+            if (self.active.count) return;   // let the others wind down first
             UYTDebugErr(@"[UYTResumable] %@: disk write failed: %@ (kept %llu bytes)",
                         self.key, self.writeError.localizedDescription, self.persisted);
             [self failWith:UYTRDError(UYTRDErrorDisk, @"not enough storage to continue the download")];
             return;
         }
-        NSInteger st = self.chunkStatus;
-        if (self.chunkTotalMismatch) {
+
+        BOOL full = p.received >= p.end - p.start;
+        if (full) {
+            if (p.start >= self.persisted && p.end > self.persisted) {
+                [self.doneRanges addObject:@[@(p.start), @(p.end)]];
+            }
+            [self absorbDoneRanges];
+            [self checkpoint];
+            [self replayFromDisk];
+            [self fillWorkers];
+            return;
+        }
+
+        // Partial bytes of a piece that was not the prefix head are simply
+        // re-requested later (the gap search starts at `persisted`).
+        [self checkpoint];
+        if (self.reresolving) return;
+        NSInteger st = p.status;
+        if (p.totalMismatch) {
             [self sourceChanged:@"server reports a different stream length"];
             return;
         }
         if (st == 401 || st == 403 || st == 404 || st == 410 || st == 416 || st == 400) {
-            // Expired / IP-bound / revoked link: get a fresh one for the same stream.
-            UYTDebugWarn(@"[UYTResumable] %@: HTTP %ld at %llu - refreshing link", self.key, (long)st, self.persisted);
+            UYTDebugWarn(@"[UYTResumable] %@: HTTP %ld at %llu - refreshing link", self.key, (long)st, p.start);
             [self reresolve];
             return;
         }
@@ -789,13 +927,9 @@ static void UYTRDWakeAllLoaders(void) {
                 [NSString stringWithFormat:@"server keeps refusing the download (HTTP %ld)", (long)st])];
             return;
         }
-        if (error || (st != 200 && st != 206)) {
-            UYTDebugWarn(@"[UYTResumable] %@: chunk failed (HTTP %ld, %@) at %llu/%llu - retrying",
-                         self.key, (long)st, error.localizedDescription ?: @"no error", self.persisted, self.total);
-            [self retryLater:^{ [self continueTransfer]; }];
-            return;
-        }
-        [self continueTransfer];
+        UYTDebugWarn(@"[UYTResumable] %@: piece %llu-%llu failed (HTTP %ld, %@) - retrying",
+                     self.key, p.start, p.end, (long)st, error.localizedDescription ?: @"short read");
+        [self retryLater:^{ [self fillWorkers]; }];
     });
 }
 
@@ -803,8 +937,10 @@ static void UYTRDWakeAllLoaders(void) {
 
 // Exponential backoff, capped at 30 s, unlimited for transient trouble: the
 // transfer simply waits for the network to come back. Any received byte
-// resets it, and -uyt_wake (app became active) retries immediately.
+// resets it, and -uyt_wake (app became active) retries immediately. Only one
+// retry is pending at a time; it refills every free connection.
 - (void)retryLater:(dispatch_block_t)action {
+    if (self.pendingRetry) return;
     static const double delays[] = {1, 2, 4, 8, 15, 30};
     NSUInteger step = MIN(self.backoffStep, (NSUInteger)5);
     self.backoffStep++;
@@ -836,6 +972,10 @@ static void UYTRDWakeAllLoaders(void) {
         return;
     }
     self.reresolves++;
+    self.reresolving = YES;
+    // Other pieces are using the same dead link: stop them, they are re-filled
+    // after the refresh.
+    for (UYTRDPiece *p in self.active) [p.task cancel];
     NSString *vid = self.journal[@"videoID"];
     if (!vid.length) vid = UYTRDVideoIDForKey(self.key);
     if (!vid.length) {
@@ -845,6 +985,7 @@ static void UYTRDWakeAllLoaders(void) {
     [UYTDownloadPipeline fetchFormatsForVideoID:vid completion:^(NSArray<UYTStreamFormat *> *formats, NSError *ferr) {
         dispatch_async(self.work, ^{
             if (self.stopped) { [self cleanup]; return; }
+            if (self.done) return;
             if (!formats.count) {
                 // Usually offline: not the stream's fault, retry the refresh.
                 self.reresolves--;
@@ -870,8 +1011,9 @@ static void UYTRDWakeAllLoaders(void) {
             self.journal[@"url"] = match.absoluteString ?: @"";
             UYTResumableRegisterDownloadURL(vid, match);
             [self checkpoint];
+            self.reresolving = NO;
             UYTDebugInfo(@"[UYTResumable] %@: link refreshed, continuing at %llu", self.key, self.persisted);
-            [self continueTransfer];
+            [self fillWorkers];
         });
     }];
 }
@@ -891,6 +1033,7 @@ static void UYTRDWakeAllLoaders(void) {
     if (!self.journal) return;
     if (self.handle) [self.handle synchronizeAndReturnError:nil];   // data first...
     self.journal[@"bytes"] = @(self.persisted);                     // ...then the claim
+    self.journal[@"pieces"] = [self.doneRanges copy] ?: @[];
     self.journal[@"updated"] = @(UYTRDNow());
     UYTRDWriteJournal(self.key, self.journal);
     self.checkpointedAt = self.persisted;
@@ -911,6 +1054,7 @@ static void UYTRDWakeAllLoaders(void) {
 - (void)failWith:(NSError *)error {
     if (self.done) return;
     self.done = YES;
+    for (UYTRDPiece *p in self.active) [p.task cancel];
     [self checkpoint];
     UYTDebugWarn(@"[UYTResumable] %@: failing client (%@), %llu/%llu bytes kept on disk",
                  self.key, error.localizedDescription, self.persisted, self.total);
@@ -924,6 +1068,7 @@ static void UYTRDWakeAllLoaders(void) {
     if (self.cleanedUp) return;
     self.cleanedUp = YES;
     self.pendingRetry = nil;
+    for (UYTRDPiece *p in self.active) [p.task cancel];
     if (self.handle) {
         [self checkpoint];
         [self.handle closeAndReturnError:nil];

@@ -20,6 +20,11 @@ NS_ASSUME_NONNULL_BEGIN
 extern "C" {
 #endif
 
+/// NSUserDefaults key (NSInteger 1-8): how many Range connections each
+/// download stream uses at once. Read when a transfer starts.
+extern NSString * const UYTResumableConnectionsKey;
+NSUInteger UYTResumableConnectionCount(void);
+
 /// Remember that `url` is a uYou download of `videoID`, so the resumable
 /// protocol claims it and can re-resolve it after the link expires.
 void UYTResumableRegisterDownloadURL(NSString * _Nullable videoID, NSURL * _Nullable url);
