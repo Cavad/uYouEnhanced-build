@@ -4,8 +4,12 @@
 #import <UIKit/UIKit.h>
 #import <unistd.h>
 #import <stdio.h>
+#import <string.h>
 #import <sys/types.h>
-#import <pthread.h>
+#import <pthread/pthread.h>
+#import <execinfo.h>
+#import <signal.h>
+#import <fcntl.h>
 #import "UYTLog.h"
 
 typedef NS_ENUM(NSInteger, UYTKind) {
@@ -40,6 +44,9 @@ typedef NS_ENUM(NSInteger, UYTKind) {
 static NSMutableArray<NSString *> *UYTLogRing;
 static NSObject *UYTLogLock;
 static NSString *UYTLogFile;
+static NSString *UYTCrashFile;
+static NSString *UYTPreviousSessionTail;
+static char gUYTCrashPath[1024];
 static NSFileHandle *UYTLogHandle;
 static NSString *UYTSessionStart;
 static int UYTOrigStderr = -1;
@@ -55,12 +62,16 @@ static NSString *UYTDocDir(void) {
 
 static NSString *UYTNowStamp(void) {
     static NSDateFormatter *df;
+    static NSObject *dfLock;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        dfLock = [NSObject new];
         df = [NSDateFormatter new];
         df.dateFormat = @"HH:mm:ss.SSS";
     });
-    return [df stringFromDate:[NSDate date]];
+    @synchronized (dfLock) {
+        return [df stringFromDate:[NSDate date]];
+    }
 }
 
 static NSString *UYTCap(NSString *text, NSUInteger cap) {
@@ -188,12 +199,31 @@ void UYTDebugCaptureLine(NSString *raw) {
     }
 }
 
+static void UYTWriteCrashSignal(int sig) {
+    if (gUYTCrashPath[0]) {
+        int fd = open(gUYTCrashPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            char hdr[64];
+            int n = snprintf(hdr, sizeof(hdr), "signal=%d\n", sig);
+            if (n > 0) (void)write(fd, hdr, (size_t)n);
+            void *frames[64];
+            int count = backtrace(frames, 64);
+            if (count > 0) backtrace_symbols_fd(frames, count, fd);
+            close(fd);
+        }
+    }
+    raise(sig);
+}
+
 static void UYTHandleUncaught(NSException *exception) {
     @autoreleasepool {
         UYTWriteMessage(@"[UYT-E]", [NSString stringWithFormat:
             @"UNCAUGHT EXCEPTION: %@\nReason: %@\n%@",
             exception.name ?: @"?", exception.reason ?: @"?",
             [exception.callStackSymbols componentsJoinedByString:@"\n"]]);
+        @synchronized (UYTLogLock) {
+            @try { [UYTLogHandle synchronizeFile]; } @catch (NSException *e) {}
+        }
     }
 }
 
@@ -224,6 +254,24 @@ void UYTLogInstall(void) {
         UYTLogLock = [NSObject new];
         UYTLogRing = [NSMutableArray array];
         UYTLogFile = [UYTDocDir() stringByAppendingPathComponent:@"uYouEnhanced-Debug.log"];
+        UYTCrashFile = [UYTDocDir() stringByAppendingPathComponent:@"uYouEnhanced-Crash.log"];
+        const char *cp = UYTCrashFile.fileSystemRepresentation;
+        if (cp && strlen(cp) < sizeof(gUYTCrashPath)) strcpy(gUYTCrashPath, cp);
+        @try {
+            if ([[NSFileManager defaultManager] fileExistsAtPath:UYTLogFile]) {
+                NSData *raw = [NSData dataWithContentsOfFile:UYTLogFile];
+                if (raw.length > 0) {
+                    NSUInteger take = MIN((NSUInteger)12288, raw.length);
+                    NSData *tail = [raw subdataWithRange:NSMakeRange(raw.length - take, take)];
+                    NSString *str = [[NSString alloc] initWithData:tail encoding:NSUTF8StringEncoding];
+                    if (str.length) {
+                        NSArray<NSString *> *lines = [str componentsSeparatedByString:@"\n"];
+                        NSUInteger keep = MIN((NSUInteger)120, lines.count);
+                        UYTPreviousSessionTail = [[lines subarrayWithRange:NSMakeRange(lines.count - keep, keep)] componentsJoinedByString:@"\n"];
+                    }
+                }
+            }
+        } @catch (NSException *e) {}
         UYTRotateLogFile();
         UYTSessionStart = UYTNowStamp();
 
@@ -256,6 +304,15 @@ void UYTLogInstall(void) {
         }
 
         NSSetUncaughtExceptionHandler(&UYTHandleUncaught);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = UYTWriteCrashSignal;
+        sa.sa_flags = SA_RESETHAND;
+        sigemptyset(&sa.sa_mask);
+        int sigs[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE};
+        for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+            sigaction(sigs[i], &sa, NULL);
+        }
     });
 }
 
@@ -642,6 +699,21 @@ NSString *UYTDebugFullReport(void) {
         }
         [s appendFormat:@"\n---- RECENT TWEAK ACTIVITY (%lu distinct) ----\n", (unsigned long)recent.count];
         UYTAppendGroups(s, recent, 300, 40, YES);
+
+        if (UYTCrashFile.length && [[NSFileManager defaultManager] fileExistsAtPath:UYTCrashFile]) {
+            NSString *crashText = [NSString stringWithContentsOfFile:UYTCrashFile encoding:NSUTF8StringEncoding error:nil];
+            if (crashText.length) {
+                [s appendString:@"\n---- LAST NATIVE CRASH BACKTRACE ----\n"];
+                [s appendString:UYTCap(crashText, 6000)];
+                [s appendString:@"\n"];
+            }
+        }
+
+        if (UYTPreviousSessionTail.length) {
+            [s appendString:@"\n---- PREVIOUS SESSION TAIL ----\n"];
+            [s appendString:UYTCap(UYTPreviousSessionTail, 8000)];
+            [s appendString:@"\n"];
+        }
 
         NSString *selPath = [UYTDocDir() stringByAppendingPathComponent:@"uYouUnrecognizedSelector.log"];
         if ([[NSFileManager defaultManager] fileExistsAtPath:selPath]) {

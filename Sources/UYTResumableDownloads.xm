@@ -2130,6 +2130,7 @@ static void UYTRDCollectGarbage(void) {
             c.allowsCellularAccess = configuration.allowsCellularAccess;
             c.allowsExpensiveNetworkAccess = configuration.allowsExpensiveNetworkAccess;
             c.allowsConstrainedNetworkAccess = configuration.allowsConstrainedNetworkAccess;
+            c.HTTPMaximumConnectionsPerHost = kUYTRDGlobalConnections;
             NSMutableArray *classes = [c.protocolClasses mutableCopy] ?: [NSMutableArray array];
             Class mine = [UYTResumableURLProtocol class];
             if (![classes containsObject:mine]) [classes insertObject:mine atIndex:0];
