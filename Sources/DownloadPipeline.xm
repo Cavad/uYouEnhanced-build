@@ -662,6 +662,67 @@ static NSString *UYTFormatDesc(UYTStreamFormat *f) {
 
 @end
 
+#pragma mark - Media-server feedback (client rotation driven by real downloads)
+
+NSString *UYTPipelineClientNameForMediaURL(NSURL *mediaURL) {
+    if (!mediaURL) return nil;
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:mediaURL resolvingAgainstBaseURL:NO];
+    for (NSURLQueryItem *q in comps.queryItems ?: @[]) {
+        if ([q.name isEqualToString:@"c"] && q.value.length) return q.value;
+    }
+    return nil;
+}
+
+static NSArray<NSNumber *> *UYTClientIndicesForMediaURL(NSURL *url) {
+    NSMutableArray<NSNumber *> *exact = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *byName = [NSMutableArray array];
+    NSString *c = UYTPipelineClientNameForMediaURL(url);
+    if (!c.length) return exact;
+    NSString *cver = nil;
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    for (NSURLQueryItem *q in comps.queryItems ?: @[]) {
+        if ([q.name isEqualToString:@"cver"]) cver = q.value;
+    }
+    NSArray<NSDictionary *> *profiles = UYTClientProfiles();
+    for (NSUInteger i = 0; i < profiles.count; i++) {
+        if (![profiles[i][@"name"] isEqualToString:c]) continue;
+        [byName addObject:@(i)];
+        if (cver.length && [profiles[i][@"version"] isEqualToString:cver]) [exact addObject:@(i)];
+    }
+    return exact.count ? exact : byName;
+}
+
+void UYTPipelineReportMediaStatus(NSURL *mediaURL, NSInteger httpStatus) {
+    @try {
+        NSArray<NSNumber *> *idxs = UYTClientIndicesForMediaURL(mediaURL);
+        if (!idxs.count) return;
+        if (httpStatus == 401 || httpStatus == 403 || httpStatus == 410) {
+            UYTEnsureClientHealth();
+            for (NSNumber *i in idxs) {
+                UYTPenalizeClient(i.intValue, 2);
+                @synchronized(UYTClientHealthLock) {
+                    if (UYTLastGoodClient == i.intValue) UYTLastGoodClient = -1;
+                }
+            }
+            UYTDebugWarn(@"[UYTPipeline] media server refused %@ links (HTTP %ld) - next resolve rotates to another client",
+                         UYTPipelineClientNameForMediaURL(mediaURL), (long)httpStatus);
+        } else if (httpStatus == 200 || httpStatus == 206) {
+            UYTRewardClient(idxs.firstObject.intValue);
+        }
+    } @catch (NSException *e) {}
+}
+
+NSString *UYTPipelineUserAgentForMediaURL(NSURL *mediaURL) {
+    @try {
+        NSArray<NSNumber *> *idxs = UYTClientIndicesForMediaURL(mediaURL);
+        if (!idxs.count) return nil;
+        NSString *ua = UYTClientProfiles()[idxs.firstObject.unsignedIntegerValue][@"userAgent"];
+        return ua.length ? ua : nil;
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
 void UYTRefreshResolvedURLsForVideo(NSString *vid) {
     if (!vid.length) return;
     UYTDebugInfo(@"refreshing resolved URLs for %@ (client rotation)", vid);
@@ -1025,10 +1086,11 @@ static NSInteger UYTLegFromName(NSString *name) {
             long long got = task.countOfBytesReceived;
             long long expected = task.countOfBytesExpectedToReceive;
             if (error || status >= 400) {
-                UYTDebugErr(@"[UYTPipeline] task FAILED itag=%@ status=%ld err=%ld %@ (got %lld/%lld)",
-                            UYTURLItag(url), (long)status,
+                UYTDebugErr(@"[UYTPipeline] task FAILED itag=%@ client=%@ status=%ld err=%ld %@ (got %lld/%lld)",
+                            UYTURLItag(url), UYTPipelineClientNameForMediaURL(url) ?: @"?", (long)status,
                             (long)(error ? error.code : 0),
                             error.localizedDescription ?: @"no NSError", got, expected);
+                if (status >= 400) UYTPipelineReportMediaStatus(url, status);
                 // #1024: a media-host 403/0-byte response invalidates the
                 // resolved URL. Drop it and re-resolve once per cooldown window
                 // instead of letting uYou report a false "Completed".

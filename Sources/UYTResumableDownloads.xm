@@ -34,7 +34,7 @@ typedef NS_ENUM(NSInteger, UYTRDErrorCode) {
 static const unsigned long long kUYTRDChunkSize = 4ULL * 1024ULL * 1024ULL;
 static const unsigned long long kUYTRDCheckpointBytes = 1ULL * 1024ULL * 1024ULL;
 static const NSUInteger kUYTRDDiskReadSize = 512 * 1024;
-static const NSUInteger kUYTRDMaxReresolves = 4;      // without any progress in between
+static const NSUInteger kUYTRDMaxReresolves = 8;      // without progress; enough to rotate through every client
 static const NSUInteger kUYTRDMaxHardFailures = 12;   // odd HTTP statuses, without progress
 
 static NSTimeInterval UYTRDNow(void) { return [[NSDate date] timeIntervalSince1970]; }
@@ -453,6 +453,7 @@ static void UYTRDWakeAllLoaders(void) {
 @property (nonatomic, assign) NSUInteger hardFailures;
 @property (nonatomic, assign) NSUInteger retryGeneration;
 @property (nonatomic, copy) dispatch_block_t pendingRetry;
+@property (nonatomic, strong) NSURL *reportedWorkingURL;
 @end
 
 @implementation UYTResumableURLProtocol
@@ -790,6 +791,10 @@ static void UYTRDWakeAllLoaders(void) {
         if ([lk isEqualToString:@"range"] || [lk hasPrefix:@"if-"] || [lk isEqualToString:@"accept-encoding"]) return;
         [r setValue:v forHTTPHeaderField:k];
     }];
+    // Send the User-Agent of the client that issued this link, as that app
+    // itself would; links are tied to their client.
+    NSString *clientUA = UYTPipelineUserAgentForMediaURL(self.currentURL);
+    if (clientUA.length) [r setValue:clientUA forHTTPHeaderField:@"User-Agent"];
     [r setValue:[NSString stringWithFormat:@"bytes=%llu-%llu", start, end - 1] forHTTPHeaderField:@"Range"];
     [r setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
 
@@ -847,6 +852,10 @@ static void UYTRDWakeAllLoaders(void) {
             self.writeError = err ?: UYTRDError(UYTRDErrorDisk, @"write failed");
             for (UYTRDPiece *other in self.active) [other.task cancel];
             return;
+        }
+        if (p.received == 0 && ![self.reportedWorkingURL isEqual:self.currentURL]) {
+            self.reportedWorkingURL = self.currentURL;
+            UYTPipelineReportMediaStatus(self.currentURL, 206);
         }
         p.received += d.length;
         self.backoffStep = 0;
@@ -913,7 +922,9 @@ static void UYTRDWakeAllLoaders(void) {
             return;
         }
         if (st == 401 || st == 403 || st == 404 || st == 410 || st == 416 || st == 400) {
-            UYTDebugWarn(@"[UYTResumable] %@: HTTP %ld at %llu - refreshing link", self.key, (long)st, p.start);
+            UYTDebugWarn(@"[UYTResumable] %@: HTTP %ld from %@ link at %llu - rotating client and refreshing",
+                         self.key, (long)st, UYTPipelineClientNameForMediaURL(self.currentURL) ?: @"?", p.start);
+            UYTPipelineReportMediaStatus(self.currentURL, st);
             [self reresolve];
             return;
         }
@@ -1004,7 +1015,22 @@ static void UYTRDWakeAllLoaders(void) {
                 if (itag.length && [[NSString stringWithFormat:@"%ld", (long)f.itag] isEqualToString:itag]) sameItagOtherFile = YES;
             }
             if (!match) {
-                [self sourceChanged:sameItagOtherFile ? @"YouTube re-encoded this quality" : @"this quality is no longer offered"];
+                // The client that answered may simply not offer this stream
+                // (or offers a different encode of it). Cool it down and ask
+                // the next client; only give up after all of them.
+                NSURL *anyURL = nil;
+                for (UYTStreamFormat *f in formats) { if (f.url.length) { anyURL = [NSURL URLWithString:f.url]; break; } }
+                NSString *answered = UYTPipelineClientNameForMediaURL(anyURL);
+                if (anyURL) UYTPipelineReportMediaStatus(anyURL, 410);
+                if (self.reresolves < kUYTRDMaxReresolves) {
+                    UYTDebugWarn(@"[UYTResumable] %@: %@ has no matching stream (%@) - trying another client",
+                                 self.key, answered ?: @"client", sameItagOtherFile ? @"different encode" : @"quality missing");
+                    [self retryLater:^{ [self reresolve]; }];
+                    return;
+                }
+                [self failWith:UYTRDError(UYTRDErrorUnresolvable,
+                    sameItagOtherFile ? @"YouTube no longer serves this exact stream - start the download again"
+                                      : @"no YouTube client offers this quality any more - pick another quality")];
                 return;
             }
             self.currentURL = match;
