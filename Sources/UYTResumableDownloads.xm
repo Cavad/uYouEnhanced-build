@@ -925,6 +925,15 @@ static void UYTRDWakeAllLoaders(void) {
             UYTDebugWarn(@"[UYTResumable] %@: HTTP %ld from %@ link at %llu - rotating client and refreshing",
                          self.key, (long)st, UYTPipelineClientNameForMediaURL(self.currentURL) ?: @"?", p.start);
             UYTPipelineReportMediaStatus(self.currentURL, st);
+            // Refused partway into a stream we were already downloading = the
+            // "first minute only without a PO token" cutoff, not an expired
+            // link. Refreshing cannot fix that: after two tries let the
+            // healer switch to a source that is served completely.
+            if ((st == 403 || st == 401) && p.start > 0 && self.reresolves >= 2) {
+                [self failWith:UYTRDError(UYTRDErrorUnresolvable,
+                    [NSString stringWithFormat:@"YouTube stops serving this stream at byte %llu (needs a token)", p.start])];
+                return;
+            }
             [self reresolve];
             return;
         }
@@ -1222,6 +1231,61 @@ static void UYTRDScheduleItemRestart(id item, NSTimeInterval forcedDelay) {
     });
 }
 
+#pragma mark - Healing: a leg failed for good - find a source YouTube serves and restart
+
+static void *kUYTRDHealCountKey = &kUYTRDHealCountKey;
+static const NSUInteger kUYTRDMaxHeals = 4;
+
+// Failure that is not the network's fault (HTTP 4xx/5xx from a direct link,
+// link unusable, our own "could not refresh"): instead of letting uYou mark
+// the item failed, look for a working source for this leg - other clients,
+// AAC/other itags, muxed streams, the player's SABR stream - and restart it.
+static BOOL UYTRDStartHeal(id item, NSURL *failedURL, NSString *why) {
+    if (!item || UYTRDItemStopped(item)) return NO;
+    NSUInteger heals = [objc_getAssociatedObject(item, kUYTRDHealCountKey) unsignedIntegerValue];
+    if (heals >= kUYTRDMaxHeals) {
+        UYTDebugErr(@"[UYTHeal] %@: giving up after %lu repairs (%@)", item, (unsigned long)heals, why);
+        return NO;   // let uYou report it
+    }
+    objc_setAssociatedObject(item, kUYTRDHealCountKey, @(heals + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSString *vid = nil;
+    @try { vid = [item valueForKey:@"videoID"]; } @catch (NSException *e) { vid = nil; }
+    if (![vid isKindOfClass:[NSString class]] || !vid.length) return NO;
+    NSMutableSet<NSString *> *excluded = UYTPipelineExcludedSourcesForItem(item);
+    if (failedURL && UYTRDIsMediaURL(failedURL)) {
+        @synchronized (item) { [excluded addObject:UYTPipelineSourceKeyForURL(failedURL)]; }
+    }
+    BOOL audio = UYTPipelineItemIsAudioLeg(item) || UYTIsAudioOnly(vid);
+    NSInteger want = 0;
+    for (NSURLQueryItem *q in [NSURLComponents componentsWithURL:failedURL resolvingAgainstBaseURL:NO].queryItems ?: @[]) {
+        if ([q.name isEqualToString:@"itag"]) want = q.value.integerValue;
+    }
+    NSSet<NSString *> *snapshot = nil;
+    @synchronized (item) { snapshot = [excluded copy]; }
+    UYTDebugWarn(@"[UYTHeal] %@ %@ leg failed (%@) - looking for a working source (repair %lu/%lu)",
+                 vid, audio ? @"audio" : @"video", why, (unsigned long)(heals + 1), (unsigned long)kUYTRDMaxHeals);
+    __weak id weakItem = item;
+    UYTPipelineFindWorkingURL(vid, audio, want, snapshot, ^(NSURL *url, NSString *how) {
+        id strongItem = weakItem;
+        if (!strongItem) return;
+        if (url) {
+            UYTDebugInfo(@"[UYTHeal] %@ %@ leg: restarting with %@", vid, audio ? @"audio" : @"video", how);
+            UYTPipelineForceRemoteURL(strongItem, url);
+            UYTResumableRegisterDownloadURL(vid, url);
+            UYTRDRestartItem(strongItem);
+        } else if ([how isEqualToString:@"network"]) {
+            // Offline right now: a repair attempt should not be used up.
+            objc_setAssociatedObject(strongItem, kUYTRDHealCountKey, @(heals), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UYTRDScheduleItemRestart(strongItem, 0);
+        } else {
+            UYTDebugErr(@"[UYTHeal] %@ %@ leg: %@ - handing the failure back to uYou", vid, audio ? @"audio" : @"video", how);
+            objc_setAssociatedObject(strongItem, kUYTRDHealCountKey, @(kUYTRDMaxHeals), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UYTRDRestartItem(strongItem);   // next failure is reported normally
+        }
+    });
+    return YES;
+}
+
 BOOL UYTResumableHandleTaskCompletion(NSURLSessionTask *task, NSError *error) {
     @try {
         if (!task) return NO;
@@ -1230,25 +1294,39 @@ BOOL UYTResumableHandleTaskCompletion(NSURLSessionTask *task, NSError *error) {
         UYTRDEnsureCoordinator();
         id item = nil;
         @synchronized (gUYTRDTaskItems) { item = [gUYTRDTaskItems objectForKey:task]; }
+        NSInteger st = [task.response isKindOfClass:[NSHTTPURLResponse class]]
+            ? ((NSHTTPURLResponse *)task.response).statusCode : 0;
 
-        if (!error) {
-            NSInteger st = [task.response isKindOfClass:[NSHTTPURLResponse class]]
-                ? ((NSHTTPURLResponse *)task.response).statusCode : 0;
-            if (st >= 200 && st < 400) {
+        if (!error && st < 400) {
+            if (st >= 200) {
                 // AF already moved the finished file into place before this
                 // callback, so the cached copy is no longer needed.
                 NSString *key = UYTRDKeyForURL(url);
                 if (key && !UYTRDIsBusy(key)) UYTRDRemoveEntry(key);
-                if (item) objc_setAssociatedObject(item, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (item) {
+                    objc_setAssociatedObject(item, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    objc_setAssociatedObject(item, kUYTRDHealCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
             }
             return NO;
         }
-        if (!UYTRDIsTransient(error)) return NO;   // includes NSURLErrorCancelled (user pause/cancel)
+        if (error && [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+            return NO;   // user pause / cancel
+        }
         if (!item || UYTRDItemStopped(item)) return NO;
-        UYTDebugWarn(@"[UYTResumable] task for %@ died (%@ %ld) - hiding it from uYou and restarting",
-                     item, error.domain, (long)error.code);
-        UYTRDScheduleItemRestart(item, 0);
-        return YES;
+        if (error && [error.domain isEqualToString:kUYTRDErrorDomain] && error.code == UYTRDErrorDisk) {
+            return NO;   // storage full: another source cannot help, let uYou say so
+        }
+        if (error && UYTRDIsTransient(error)) {
+            UYTDebugWarn(@"[UYTResumable] task for %@ died (%@ %ld) - hiding it from uYou and restarting",
+                         item, error.domain, (long)error.code);
+            UYTRDScheduleItemRestart(item, 0);
+            return YES;
+        }
+        NSString *why = error ? [NSString stringWithFormat:@"%@ %ld: %@", error.domain, (long)error.code,
+                                 error.localizedDescription ?: @""]
+                              : [NSString stringWithFormat:@"HTTP %ld", (long)st];
+        return UYTRDStartHeal(item, url, why);
     } @catch (NSException *e) {
         return NO;
     }

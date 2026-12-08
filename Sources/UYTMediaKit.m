@@ -254,6 +254,13 @@ BOOL UYTFFRun(NSArray<NSString *> *arguments) {
     return ok;
 }
 
+// Hand ffmpeg explicit "file:" URLs. A path is otherwise parsed for a
+// "protocol:" prefix, so a file named after a title like "Toji: The Ghost"
+// could be misread; "file:" also stops "%d"-style pattern expansion.
+static NSString *UYTFFFile(NSString *path) {
+    return path.length ? [@"file:" stringByAppendingString:path] : path;
+}
+
 static BOOL UYTOutputIsUsable(NSString *path) {
     if (!path.length) return NO;
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -348,7 +355,7 @@ BOOL UYTFFConvertWebmAudioToM4a(NSString *webmPath, NSString *m4aPath) {
     }
 
     BOOL ok = UYTFFRun(@[
-        @"-i", webmPath,
+        @"-i", UYTFFFile(webmPath),
         @"-map", @"0:a:0",
         @"-vn",
         @"-c:a", @"aac",
@@ -357,7 +364,7 @@ BOOL UYTFFConvertWebmAudioToM4a(NSString *webmPath, NSString *m4aPath) {
         @"-ac", @"2",
         @"-strict", @"-2",
         @"-y",
-        m4aPath,
+        UYTFFFile(m4aPath),
     ]);
     if (ok && UYTOutputIsUsable(m4aPath)) return YES;
     if ([fm fileExistsAtPath:m4aPath]) [fm removeItemAtPath:m4aPath error:nil];
@@ -374,22 +381,22 @@ BOOL UYTFFRemuxVideoAudioToMP4(NSString *videoPath, NSString *audioPath, NSStrin
     if ([fm fileExistsAtPath:outputPath]) [fm removeItemAtPath:outputPath error:nil];
 
     BOOL ok = UYTFFRun(@[
-        @"-i", videoPath,
-        @"-i", audioPath,
+        @"-i", UYTFFFile(videoPath),
+        @"-i", UYTFFFile(audioPath),
         @"-map", @"0:v:0",
         @"-map", @"1:a:0",
         @"-c", @"copy",
         @"-strict", @"-2",
         @"-movflags", @"+faststart",
         @"-y",
-        outputPath,
+        UYTFFFile(outputPath),
     ]);
     if (ok && UYTOutputIsUsable(outputPath)) return YES;
     if ([fm fileExistsAtPath:outputPath]) [fm removeItemAtPath:outputPath error:nil];
 
     ok = UYTFFRun(@[
-        @"-i", videoPath,
-        @"-i", audioPath,
+        @"-i", UYTFFFile(videoPath),
+        @"-i", UYTFFFile(audioPath),
         @"-map", @"0:v:0",
         @"-map", @"1:a:0",
         @"-c:v", @"copy",
@@ -400,7 +407,7 @@ BOOL UYTFFRemuxVideoAudioToMP4(NSString *videoPath, NSString *audioPath, NSStrin
         @"-strict", @"-2",
         @"-movflags", @"+faststart",
         @"-y",
-        outputPath,
+        UYTFFFile(outputPath),
     ]);
     if (ok && UYTOutputIsUsable(outputPath)) return YES;
     if ([fm fileExistsAtPath:outputPath]) [fm removeItemAtPath:outputPath error:nil];
@@ -418,7 +425,7 @@ BOOL UYTFFConvertWebmVideoToMp4(NSString *webmPath, NSString *mp4Path) {
     if ([fm fileExistsAtPath:mp4Path]) [fm removeItemAtPath:mp4Path error:nil];
 
     BOOL ok = UYTFFRun(@[
-        @"-i", webmPath,
+        @"-i", UYTFFFile(webmPath),
         @"-map", @"0:v:0",
         @"-map", @"0:a:0?",
         @"-c:v", @"libx264",
@@ -432,13 +439,13 @@ BOOL UYTFFConvertWebmVideoToMp4(NSString *webmPath, NSString *mp4Path) {
         @"-strict", @"-2",
         @"-movflags", @"+faststart",
         @"-y",
-        mp4Path,
+        UYTFFFile(mp4Path),
     ]);
     if (ok && UYTOutputIsUsable(mp4Path)) return YES;
     if ([fm fileExistsAtPath:mp4Path]) [fm removeItemAtPath:mp4Path error:nil];
 
     ok = UYTFFRun(@[
-        @"-i", webmPath,
+        @"-i", UYTFFFile(webmPath),
         @"-map", @"0:v:0",
         @"-map", @"0:a:0?",
         @"-c:v", @"h264_videotoolbox",
@@ -451,20 +458,20 @@ BOOL UYTFFConvertWebmVideoToMp4(NSString *webmPath, NSString *mp4Path) {
         @"-strict", @"-2",
         @"-movflags", @"+faststart",
         @"-y",
-        mp4Path,
+        UYTFFFile(mp4Path),
     ]);
     if (ok && UYTOutputIsUsable(mp4Path)) return YES;
     if ([fm fileExistsAtPath:mp4Path]) [fm removeItemAtPath:mp4Path error:nil];
 
     ok = UYTFFRun(@[
-        @"-i", webmPath,
+        @"-i", UYTFFFile(webmPath),
         @"-map", @"0:v:0",
         @"-map", @"0:a:0?",
         @"-c", @"copy",
         @"-strict", @"-2",
         @"-movflags", @"+faststart",
         @"-y",
-        mp4Path,
+        UYTFFFile(mp4Path),
     ]);
     if (ok && UYTOutputIsUsable(mp4Path)) return YES;
     if ([fm fileExistsAtPath:mp4Path]) [fm removeItemAtPath:mp4Path error:nil];

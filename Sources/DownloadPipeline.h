@@ -59,4 +59,24 @@ NSString * _Nullable UYTPipelineUserAgentForMediaURL(NSURL * _Nullable mediaURL)
 /// The innertube client name (c= parameter) of a media URL, or nil.
 NSString * _Nullable UYTPipelineClientNameForMediaURL(NSURL * _Nullable mediaURL);
 
+/// "itag:client:version" identity of a stream source (for exclusion lists).
+NSString *UYTPipelineSourceKeyForURL(NSURL * _Nullable url);
+
+/// Sources that already failed for this DownloadItem (mutable, per item).
+NSMutableSet<NSString *> * _Nullable UYTPipelineExcludedSourcesForItem(id _Nullable item);
+
+/// YES when the DownloadItem is the audio leg of a video download.
+BOOL UYTPipelineItemIsAudioLeg(id _Nullable item);
+
+/// Find a source for one leg that YouTube really serves right now: rotates
+/// innertube clients, probes each candidate with a 1 KB Range request, falls
+/// back from the asked itag to other streams / muxed streams, and finally to
+/// the player's SABR stream. Calls back on the main queue; url is nil when
+/// nothing works ("network" in how = offline, retry later).
+void UYTPipelineFindWorkingURL(NSString *vid, BOOL audio, NSInteger wantItag, NSSet<NSString *> * _Nullable excluded,
+                               void (^done)(NSURL * _Nullable url, NSString *how));
+
+/// Point a DownloadItem at a verified source (bypasses re-selection once).
+void UYTPipelineForceRemoteURL(id _Nullable item, NSURL * _Nullable url);
+
 NS_ASSUME_NONNULL_END
