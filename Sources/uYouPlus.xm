@@ -376,7 +376,7 @@ static YTMainAppControlsOverlayView *UYTCurrentControlsOverlay(void) {
 static YTReelPlayerViewController *UYTReelControllerForView(UIView *view) {
     @try {
         for (UIResponder *responder = view; responder; responder = responder.nextResponder) {
-            if ([responder isKindOfClass:[YTReelPlayerViewController class]]) {
+            if ([responder isKindOfClass:%c(YTReelPlayerViewController)]) {
                 return (YTReelPlayerViewController *)responder;
             }
         }
@@ -388,7 +388,7 @@ static YTReelPlayerViewController *UYTReelControllerForView(UIView *view) {
             NSUInteger index = 0;
             while (index < queue.count) {
                 id node = queue[index++];
-                if ([node isKindOfClass:[YTReelPlayerViewController class]]) {
+                if ([node isKindOfClass:%c(YTReelPlayerViewController)]) {
                     return (YTReelPlayerViewController *)node;
                 }
                 if ([node isKindOfClass:[UIViewController class]]) {
