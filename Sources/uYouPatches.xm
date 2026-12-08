@@ -332,9 +332,11 @@ static BOOL uYouConvertWebmAudioToM4a(NSString *webmPath, NSString *m4aPath) {
 // tmpAudioPath has no setter, so KVC on it throws NSUnknownKeyException).
 static BOOL UYTPointItemAtConvertedAudio(id uyouItem, NSString *m4aPath) {
     @try {
+        id previousFormat = [uyouItem valueForKey:@"audioFormat"];
         [uyouItem setValue:@"m4a" forKey:@"audioFormat"];
         NSString *now = [uyouItem valueForKey:@"tmpAudioPath"];
         if (![now isEqualToString:m4aPath]) {
+            [uyouItem setValue:previousFormat forKey:@"audioFormat"];
             UYTPatchWarn(@"[uYouPatches] tmpAudioPath is %@ after conversion, expected %@", now, m4aPath);
             return NO;
         }
@@ -423,18 +425,16 @@ static BOOL UYTPointItemAtConvertedAudio(id uyouItem, NSString *m4aPath) {
 }
 %end
 
-// Keep media finalization separate from network concurrency. Both leg
-// callbacks can see the same pair of inputs and attempt to merge them.
+// Prepare and deduplicate the two transfer completions before handing the
+// item to uYou. Its native conversion owns the execution, database and queue.
 static NSString * const UYTFinalizationErrorDomain = @"UYTDownloadFinalization";
+static void *UYTFinalizationStepsKey = &UYTFinalizationStepsKey;
 
-static BOOL UYTContainsPlayableMedia(NSString *path, BOOL video) {
-    if (!path.length || !UYTSizeOfFile(path)) return NO;
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
-    CMTime duration = asset.duration;
-    return CMTIME_IS_NUMERIC(duration) && CMTimeCompare(duration, kCMTimeZero) > 0 &&
-        [asset tracksWithMediaType:AVMediaTypeAudio].count > 0 &&
-        (!video || [asset tracksWithMediaType:AVMediaTypeVideo].count > 0);
-}
+typedef NS_OPTIONS(NSUInteger, UYTFinalizationStep) {
+    UYTFinalizeAudio = 1 << 0,
+    UYTFinalizeVideo = 1 << 1,
+    UYTFinalizeMP4 = 1 << 2,
+};
 
 static void UYTFinalizationFailed(DownloadItem *item, uYouItem *media, NSString *reason) {
     item.error = [NSError errorWithDomain:UYTFinalizationErrorDomain code:-1
@@ -446,139 +446,66 @@ static void UYTFinalizationFailed(DownloadItem *item, uYouItem *media, NSString 
     UYTPatchWarn(@"[UYTFinalize] %@: %@", item.videoID, reason);
 }
 
-static void UYTMuxVideoDownload(DownloadsManager *manager, DownloadItem *item, uYouItem *media,
-                                NSMutableDictionary *executions) {
-    static NSMutableSet<NSString *> *activePaths;
-    static dispatch_queue_t queue;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        activePaths = [NSMutableSet set];
-        queue = dispatch_queue_create("uyt.download.finalization", DISPATCH_QUEUE_SERIAL);
-    });
-
-    NSString *dest = media.filePath;
-    NSString *nativeOutput = media.tmpMP4Path;
-    NSString *video = media.tmpVideoPath;
-    NSString *audio = media.tmpAudioPath;
-    if (!dest.length || !nativeOutput.length || !UYTSizeOfFile(video) || !UYTSizeOfFile(audio)) return;
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if ([activePaths containsObject:dest]) return;
-        for (DownloadItem *leg in manager.downloadItemsArray) {
-            if (leg.uYouItem == media && leg.status != 2) return;
-        }
-        [activePaths addObject:dest];
-        media.isConverting = YES;
-        media.conversionInfoText = @"Combining video and audio";
-        [item updateProgress];
-        dispatch_async(queue, ^{
-            NSString *name = [NSString stringWithFormat:@"uyt-merge-%@.mp4", NSUUID.UUID.UUIDString];
-            NSString *stage = [dest.stringByDeletingLastPathComponent stringByAppendingPathComponent:name];
-            BOOL existing = UYTContainsPlayableMedia(dest, YES);
-            BOOL prepared = existing || (UYTFFSmartRemuxToMP4(video, audio, stage) && UYTContainsPlayableMedia(stage, YES));
-            dispatch_async(dispatch_get_main_queue(), ^{
-                BOOL success = prepared;
-                NSFileManager *files = NSFileManager.defaultManager;
-                BOOL stillQueued = NO;
-                for (DownloadItem *queued in manager.downloadItemsArray) {
-                    if (queued.uYouItem == media) { stillQueued = YES; break; }
-                }
-                if (!stillQueued || item.status == 3) {
-                    [activePaths removeObject:dest];
-                    [files removeItemAtPath:stage error:nil];
-                    media.isConverting = NO;
-                    return;
-                }
-
-                NSError *err = nil;
-                if (success && !existing && [files fileExistsAtPath:dest]) {
-                    success = [files replaceItemAtURL:[NSURL fileURLWithPath:dest]
-                                       withItemAtURL:[NSURL fileURLWithPath:stage] backupItemName:nil
-                                              options:0 resultingItemURL:nil error:&err];
-                } else if (success && !existing) {
-                    success = [files moveItemAtPath:stage toPath:dest error:&err];
-                }
-
-                if (!success) {
-                    [activePaths removeObject:dest];
-                    [files removeItemAtPath:stage error:nil];
-                    UYTFinalizationFailed(item, media, err.localizedDescription ?: @"Could not combine the downloaded tracks");
-                    return;
-                }
-
-                // With its intermediate outputs absent, the native callback
-                // registers the file already installed at filePath. Leave
-                // both source tracks available until registration succeeds.
-                [files removeItemAtPath:nativeOutput error:nil];
-                if ([media respondsToSelector:@selector(tmpMKVPath)] && media.tmpMKVPath.length) {
-                    [files removeItemAtPath:media.tmpMKVPath error:nil];
-                }
-                static long long nextExecutionID = -1;
-                long long executionID = nextExecutionID--;
-                NSString *key = [NSString stringWithFormat:@"%lld", executionID];
-                executions[key] = media;
-                [manager executeCallback:executionID :0];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                    [activePaths removeObject:dest];
-                    [executions removeObjectForKey:key];
-                    if (![manager.downloadItemsArray containsObject:item]) {
-                        [files removeItemAtPath:audio error:nil];
-                        [files removeItemAtPath:video error:nil];
-                    } else if (item.status != 3) {
-                        UYTFinalizationFailed(item, media, @"Could not register the completed video");
-                    }
-                });
-            });
+static void UYTHandOffDownload(DownloadItem *item, UYTFinalizationStep step, dispatch_block_t nativeCompletion) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UYTHandOffDownload(item, step, nativeCompletion);
         });
-    });
-}
+        return;
+    }
 
-static BOOL UYTFinalizeMP4(DownloadsManager *manager, DownloadItem *item) {
     uYouItem *media = item.uYouItem;
-    if (![manager respondsToSelector:@selector(executeCallback::)] ||
-        ![media respondsToSelector:@selector(tmpMP4Path)] ||
-        ![media.filePath.pathExtension.lowercaseString isEqualToString:@"mp4"]) return NO;
-    id executions = [manager valueForKey:@"ffmpegExecutions"];
-    if (![executions isKindOfClass:NSMutableDictionary.class]) return NO;
-    UYTMuxVideoDownload(manager, item, media, executions);
-    return YES;
+    if (!media || item.status == 3) return;
+    NSUInteger previous = [objc_getAssociatedObject(media, UYTFinalizationStepsKey) unsignedIntegerValue];
+    if (previous & step) return;
+
+    NSString *reason = nil;
+    @try {
+        NSString *audio = media.tmpAudioPath;
+        if (!UYTSizeOfFile(audio) || (step != UYTFinalizeAudio && !UYTSizeOfFile(media.tmpVideoPath))) {
+            reason = @"A downloaded stream is missing or empty";
+        } else if ([audio.pathExtension.lowercaseString isEqualToString:@"webm"]) {
+            NSString *m4a = [audio.stringByDeletingPathExtension stringByAppendingPathExtension:@"m4a"];
+            if (!uYouConvertWebmAudioToM4a(audio, m4a) || !UYTPointItemAtConvertedAudio(media, m4a)) {
+                reason = @"Could not prepare the downloaded audio";
+            }
+        }
+
+        if (!reason) {
+            objc_setAssociatedObject(media, UYTFinalizationStepsKey, @(previous | step), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UYTPatchInfo(@"[UYTFinalize] handing %@ to uYou for step %lu", item.videoID, (unsigned long)step);
+            nativeCompletion();
+            return;
+        }
+    } @catch (NSException *exception) {
+        UYTPatchWarn(@"[UYTFinalize] uYou completion exception %@ for %@", exception.name, item.videoID);
+        reason = @"Could not finish processing the downloaded media";
+    }
+    NSUInteger attempted = [objc_getAssociatedObject(media, UYTFinalizationStepsKey) unsignedIntegerValue];
+    objc_setAssociatedObject(media, UYTFinalizationStepsKey, @(attempted & ~step), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UYTFinalizationFailed(item, media, reason);
 }
 
 %hook DownloadsManager
 
 - (void)addMetadataToAudioForDownloadItem:(DownloadItem *)item {
-    uYouItem *media = item.uYouItem;
-    NSString *audio = media.tmpAudioPath;
-    if (!UYTSizeOfFile(audio)) {
-        UYTFinalizationFailed(item, media, @"The downloaded audio file is missing");
-        return;
-    }
-    if ([audio.pathExtension.lowercaseString isEqualToString:@"webm"]) {
-        NSString *m4a = [audio.stringByDeletingPathExtension stringByAppendingPathExtension:@"m4a"];
-        if (!uYouConvertWebmAudioToM4a(audio, m4a) || !UYTPointItemAtConvertedAudio(media, m4a)) {
-            UYTFinalizationFailed(item, media, @"Could not prepare the downloaded audio");
-            return;
-        }
-    }
-    @try {
-        %orig;
-    } @catch (NSException *error) {
-        UYTFinalizationFailed(item, media, @"Could not save the downloaded audio metadata");
-    }
+    UYTHandOffDownload(item, UYTFinalizeAudio, ^{ %orig; });
 }
 
 - (void)mergeAudioWithVideoForDownloadItem:(DownloadItem *)item {
-    if (!UYTFinalizeMP4(self, item)) %orig;
+    UYTHandOffDownload(item, UYTFinalizeVideo, ^{ %orig; });
 }
 
 - (void)mergeAudioWithMP4VideoForDownloadItem:(DownloadItem *)item {
-    if (!UYTFinalizeMP4(self, item)) %orig;
+    UYTHandOffDownload(item, UYTFinalizeMP4, ^{ %orig; });
 }
 
 - (void)resumeDownloadWithDownloadIdentifier:(id)identifier {
     DownloadItem *item = [self downloadItemForIdentifier:identifier];
     uYouItem *media = item.uYouItem;
-    if (item.status == 6 && [item.error.domain isEqualToString:UYTFinalizationErrorDomain] && [media isDownloadFinished]) {
+    if (item.status == 6 && [item.error.domain isEqualToString:UYTFinalizationErrorDomain] &&
+        UYTSizeOfFile(media.tmpAudioPath) && (media.type == 0 || UYTSizeOfFile(media.tmpVideoPath))) {
+        objc_setAssociatedObject(media, UYTFinalizationStepsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         item.error = nil;
         item.status = 2;
         if (media.type == 0) [self addMetadataToAudioForDownloadItem:item];

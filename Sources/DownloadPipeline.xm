@@ -1446,6 +1446,11 @@ void UYTPipelineForceRemoteURL(id item, NSURL *url) {
 
 static void *UYTDownloadResultErrorKey = &UYTDownloadResultErrorKey;
 
+static NSError *UYTDownloadHTTPFailure(NSInteger status) {
+    NSString *reason = [NSString stringWithFormat:@"Media download returned HTTP %ld", (long)status];
+    return [NSError errorWithDomain:@"UYTDownload" code:status userInfo:@{NSLocalizedDescriptionKey: reason}];
+}
+
 static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
     NSString *host = url.host.lowercaseString;
     return [host isEqualToString:@"googlevideo.com"] || [host hasSuffix:@".googlevideo.com"];
@@ -1464,7 +1469,11 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
     if ([item valueForKey:@"downloadTask"] != task) return;
     NSInteger status = [task.response isKindOfClass:[NSHTTPURLResponse class]]
         ? ((NSHTTPURLResponse *)task.response).statusCode : 0;
-    if (status >= 400) return;   // AF would move the HTTP error body to the media destination.
+    if (status >= 400) {
+        objc_setAssociatedObject(task, UYTDownloadResultErrorKey, UYTDownloadHTTPFailure(status),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
 
     unsigned long long bytes = UYTSizeOfFile(location.path);
     long long expected = task.response.expectedContentLength;
@@ -1533,9 +1542,7 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
             long long expected = task.countOfBytesExpectedToReceive;
             BOOL tracked = UYTResumableTrackedItem(task) != nil;
             if (!error && tracked && status >= 400) {
-                NSString *reason = [NSString stringWithFormat:@"Media download returned HTTP %ld", (long)status];
-                error = [NSError errorWithDomain:@"UYTDownload" code:status
-                                         userInfo:@{NSLocalizedDescriptionKey: reason}];
+                error = UYTDownloadHTTPFailure(status);
             }
             if (error || status >= 400) {
                 UYTDebugErr(@"[UYTPipeline] task FAILED itag=%@ client=%@ status=%ld error=%@ %ld %@ (got %lld/%lld)",

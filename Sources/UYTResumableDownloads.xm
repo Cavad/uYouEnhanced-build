@@ -486,7 +486,7 @@ static void UYTRDWakeAllLoaders(void) {
 @interface UYTResumableURLProtocol ()
 @property (nonatomic, strong) NSThread *clientThread;
 @property (nonatomic, copy) NSArray<NSString *> *clientModes;
-@property (nonatomic, strong) dispatch_queue_t work;
+@property (atomic, strong) dispatch_queue_t work;
 @property (atomic, assign) BOOL stopped;
 @property (atomic, copy) NSArray<NSURLSessionTask *> *taskSnapshot;   // for -stopLoading
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *taskStarts; // @synchronized
@@ -598,6 +598,7 @@ static void UYTRDWakeAllLoaders(void) {
     self.clientModes = (mode.length && ![mode isEqualToString:NSDefaultRunLoopMode])
         ? @[NSDefaultRunLoopMode, mode] : @[NSDefaultRunLoopMode];
     self.work = dispatch_queue_create("uyt.resumable.transfer", DISPATCH_QUEUE_SERIAL);
+    if (self.stopped) return;
     if ([self.request.URL isEqual:UYTResumableUnresolvedAudioURL()] || [self.request.URL isEqual:UYTRDFreshSourceURL()]) {
         [self.client URLProtocol:self didFailWithError:UYTRDError(UYTRDErrorSourceChanged, @"download source needs resolving")];
         return;
@@ -639,7 +640,8 @@ static void UYTRDWakeAllLoaders(void) {
 - (void)stopLoading {
     self.stopped = YES;
     for (NSURLSessionTask *t in self.taskSnapshot) [t cancel];
-    dispatch_async(self.work, ^{ [self cleanup]; });
+    dispatch_queue_t work = self.work;
+    if (work) dispatch_async(work, ^{ [self cleanup]; });
 }
 
 - (void)acquireAttempt:(NSUInteger)attempt {
