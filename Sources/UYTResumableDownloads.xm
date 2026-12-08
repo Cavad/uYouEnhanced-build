@@ -1315,7 +1315,17 @@ static void UYTRDRestartItem(id item) {
     }
     NSURLSessionTask *cur = nil;
     @try { cur = [item valueForKey:@"downloadTask"]; } @catch (NSException *e) { cur = nil; }
-    if ([cur isKindOfClass:[NSURLSessionTask class]] && cur.state == NSURLSessionTaskStateRunning) return;
+    if ([cur isKindOfClass:[NSURLSessionTask class]] &&
+        (cur.state == NSURLSessionTaskStateRunning || cur.state == NSURLSessionTaskStateCanceling)) {
+        if (!objc_getAssociatedObject(item, kUYTRDNextRequestKey)) return;
+        // AF can report completion before the task's state has settled.
+        // Keep the replacement pending through that callback boundary.
+        if ([objc_getAssociatedObject(item, kUYTRDRetryCountKey) unsignedIntegerValue] < 3) {
+            UYTRDScheduleItemRestart(item, 0.5);
+            return;
+        }
+        [cur cancel];
+    }
     @try {
         UYTDebugInfo(@"[UYTResumable] restarting download item %@", item);
         ((void (*)(id, SEL))objc_msgSend)(item, @selector(createDownloadTask));
@@ -1624,9 +1634,9 @@ static void UYTRDCollectGarbage(void) {
     }
     NSURLSessionDownloadTask *task = %orig(request, progress, destination, completion);
     if (item && task) {
-        if (restart && UYTRDIsMediaURL(request.URL)) {
+        if (restart) {
             objc_setAssociatedObject(item, kUYTRDNextRequestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            if ([restart isEqualToString:@"whole"]) {
+            if ([restart isEqualToString:@"whole"] && UYTRDIsMediaURL(request.URL)) {
                 objc_setAssociatedObject(task, kUYTRDWholeTaskKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         }
