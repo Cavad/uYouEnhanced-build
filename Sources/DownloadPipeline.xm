@@ -1126,7 +1126,7 @@ NSMutableSet<NSString *> *UYTPipelineExcludedSourcesForItem(id item) {
         NSMutableSet *set = objc_getAssociatedObject(item, UYTExcludedSourcesKey);
         if (!set) {
             set = [NSMutableSet set];
-            objc_setAssociatedObject(item, UYTExcludedSourcesKey, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(item, UYTExcludedSourcesKey, set, OBJC_ASSOCIATION_RETAIN);
         }
         return set;
     }
@@ -1235,8 +1235,8 @@ static NSArray<UYTStreamFormat *> *UYTCandidateFormats(NSArray<UYTStreamFormat *
         r = [UYTProbeRouter new];
         r.waiters = [NSMutableDictionary dictionary];
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        cfg.timeoutIntervalForRequest = 15;
-        cfg.timeoutIntervalForResource = 30;
+        cfg.timeoutIntervalForRequest = 6;
+        cfg.timeoutIntervalForResource = 12;
         cfg.URLCache = nil;
         NSOperationQueue *q = [NSOperationQueue new];
         q.maxConcurrentOperationCount = 1;
@@ -1276,21 +1276,28 @@ static void UYTProbeMediaURL(NSURL *url, void (^done)(NSInteger status)) {
         done([[NSFileManager defaultManager] fileExistsAtPath:url.path] ? 200 : 404);
         return;
     }
-    // One retry per range on a network error, so a single timeout on a flaky
-    // connection does not end the whole repair as "offline".
+    // One quick retry per range on a transient timeout.
     void (^probeOnce)(unsigned long long, void (^)(NSInteger)) = ^(unsigned long long from, void (^cb)(NSInteger)) {
         UYTProbeRange(url, from, ^(NSInteger st) {
             if (st != -1) { cb(st); return; }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
                            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ UYTProbeRange(url, from, cb); });
         });
     };
-    probeOnce(0, ^(NSInteger head) {
-        unsigned long long clen = strtoull([UYTURLParam(url, @"clen") ?: @"0" UTF8String], NULL, 10);
-        // HTTP 200 indicates the host ignored Range and can be tried as a
-        // whole-file request. A 206 head calls for a real tail probe.
-        if (head != 206 || clen <= 4096) { done(head); return; }
-        probeOnce(clen - 1024, done);
+    unsigned long long clen = strtoull([UYTURLParam(url, @"clen") ?: @"0" UTF8String], NULL, 10);
+    if (clen <= 4096) {
+        probeOnce(0, done);
+        return;
+    }
+    // Probe the tail first: 206 confirms reachability AND no cutoff in 1 RTT;
+    // 401/403/410 rejects a cutoff/expired link in 1 RTT. Only fall back to
+    // byte 0 when the server ignores or rejects ranges (200/416).
+    probeOnce(clen - 1024, ^(NSInteger tail) {
+        if (tail == 200 || tail == 416) {
+            probeOnce(0, done);
+            return;
+        }
+        done(tail);
     });
 }
 
@@ -1300,7 +1307,7 @@ static void UYTProbeRange(NSURL *url, unsigned long long from, void (^done)(NSIn
         return;
     }
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                 timeoutInterval:15];
+                                                 timeoutInterval:6];
     [r setValue:[NSString stringWithFormat:@"bytes=%llu-%llu", from, from + 1023] forHTTPHeaderField:@"Range"];
     NSString *ua = UYTPipelineUserAgentForMediaURL(url);
     if (ua.length) [r setValue:ua forHTTPHeaderField:@"User-Agent"];
@@ -1323,14 +1330,17 @@ static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutabl
 static void UYTProbeCandidates(NSString *vid, BOOL audio, NSMutableSet<NSString *> *excluded,
                                NSArray<UYTStreamFormat *> *cands, NSUInteger i,
                                UYTWorkingSourceCompletion done, dispatch_block_t exhausted) {
-    if (i >= cands.count || i >= 10) {
+    if (i >= cands.count || i >= 4) {
         exhausted();
         return;
     }
     UYTStreamFormat *f = cands[i];
     NSURL *u = [NSURL URLWithString:f.url];
     NSString *source = UYTPipelineSourceKeyForURL(u);
-    if ([excluded containsObject:source]) {
+    BOOL isAdaptive = !(f.hasAudio && f.hasVideo);
+    NSString *clientKey = [NSString stringWithFormat:@"client:%@:%@",
+                           UYTPipelineClientNameForMediaURL(u) ?: @"?", UYTURLParam(u, @"cver") ?: @""];
+    if ([excluded containsObject:source] || (isAdaptive && [excluded containsObject:clientKey])) {
         UYTProbeCandidates(vid, audio, excluded, cands, i + 1, done, exhausted);
         return;
     }
@@ -1349,6 +1359,7 @@ static void UYTProbeCandidates(NSString *vid, BOOL audio, NSMutableSet<NSString 
         }
         if (st == 401 || st == 403 || st == 410) UYTPipelineReportMediaStatus(u, st);
         if (st > 0) [excluded addObject:source];
+        if (isAdaptive && (st == 401 || st == 403)) [excluded addObject:clientKey];
         UYTProbeCandidates(vid, audio, excluded, cands, i + 1, done, exhausted);
     });
 }
@@ -1438,7 +1449,7 @@ void UYTPipelineFindWorkingURL(NSString *vid, BOOL audio, NSInteger wantItag, NS
 
 void UYTPipelineForceRemoteURL(id item, NSURL *url) {
     if (!item || !url) return;
-    objc_setAssociatedObject(item, UYTForcedRemoteURLKey, url, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(item, UYTForcedRemoteURLKey, url, OBJC_ASSOCIATION_RETAIN);
     @try {
         ((void (*)(id, SEL, NSURL *))objc_msgSend)(item, @selector(setRemoteURL:), url);
     } @catch (NSException *e) {}
@@ -1471,7 +1482,7 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
         ? ((NSHTTPURLResponse *)task.response).statusCode : 0;
     if (status >= 400) {
         objc_setAssociatedObject(task, UYTDownloadResultErrorKey, UYTDownloadHTTPFailure(status),
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                                 OBJC_ASSOCIATION_RETAIN);
         return;
     }
 
@@ -1484,7 +1495,7 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
         [mime hasPrefix:@"text/"] || [mime isEqualToString:@"application/json"]) {
         NSError *failure = [NSError errorWithDomain:@"UYTDownload" code:NSURLErrorBadServerResponse
                                           userInfo:@{NSLocalizedDescriptionKey: @"Incomplete or invalid media response"}];
-        objc_setAssociatedObject(task, UYTDownloadResultErrorKey, failure, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(task, UYTDownloadResultErrorKey, failure, OBJC_ASSOCIATION_RETAIN);
         return;
     }
     BOOL muxedAudio = UYTIsGoogleVideoDownload(url) && (UYTPipelineItemIsAudioLeg(item) || UYTIsAudioOnly(item.videoID)) &&
@@ -1498,7 +1509,7 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
         if (!UYTFFExtractMP4AudioToM4a(location.path, output)) {
             NSError *error = [NSError errorWithDomain:@"UYTDownload" code:-1
                                              userInfo:@{NSLocalizedDescriptionKey: @"Could not extract audio from the fallback stream"}];
-            objc_setAssociatedObject(task, UYTDownloadResultErrorKey, error, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(task, UYTDownloadResultErrorKey, error, OBJC_ASSOCIATION_RETAIN);
             return;
         }
         UYTDebugInfo(@"[UYTPipeline] extracted audio from muxed itag=%@ for %@", UYTURLItag(url), item.videoID);
@@ -1524,7 +1535,7 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
     if (moveError || !target || UYTSizeOfFile(destination) != bytes) {
         NSError *failure = moveError ?: [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError
                                                         userInfo:@{NSLocalizedDescriptionKey: @"Could not save the downloaded media"}];
-        objc_setAssociatedObject(task, UYTDownloadResultErrorKey, failure, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(task, UYTDownloadResultErrorKey, failure, OBJC_ASSOCIATION_RETAIN);
     } else {
         UYTResumableMarkTaskValidated(task);
     }
@@ -1659,7 +1670,7 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
         BOOL audioMP4 = UYTResolvedAudioIsMP4([videoID description]);
 
         objc_setAssociatedObject(self, UYTDownloadItemAudioLegKey, @(audioLeg),
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                                 OBJC_ASSOCIATION_RETAIN);
         UYTDebugInfo(@"[UYTPipeline] DownloadItem init vid=%@ downloadID=%@ file=%@ cached=%@ title=%@ leg=%@ audioMP4=%d",
                      videoID, downloadID, filePath, cachedPath, [uYouItem valueForKey:@"title"],
                      audioLeg ? @"AUDIO" : @"VIDEO", audioMP4);
@@ -1691,7 +1702,7 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
     // A source the healer verified (or the SABR capture file): use it as is.
     NSURL *forced = objc_getAssociatedObject(self, UYTForcedRemoteURLKey);
     if (forced) {
-        objc_setAssociatedObject(self, UYTForcedRemoteURLKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, UYTForcedRemoteURLKey, nil, OBJC_ASSOCIATION_RETAIN);
         UYTRegisterRemoteURLForVideoID(vid, forced.absoluteString);
         UYTDebugInfo(@"[UYTPipeline] %@ leg %@ -> verified source itag=%@ client=%@",
                      (isAudioLeg || audioOnly) ? @"audio" : @"video", vid, UYTURLItag(forced),
@@ -1812,7 +1823,7 @@ static void *UYTProgressLogKey = &UYTProgressLogKey;
         NSTimeInterval now = CFAbsoluteTimeGetCurrent();
         NSNumber *last = objc_getAssociatedObject(self, UYTProgressLogKey);
         if (last && !edge && (now - last.doubleValue) < 2.0) return;
-        objc_setAssociatedObject(self, UYTProgressLogKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, UYTProgressLogKey, @(now), OBJC_ASSOCIATION_RETAIN);
         UYTDebugInfo(@"[UYTPipeline] progress vid=%@ p=%.2f total=%@ dl=%@ status=%@ error=%@",
                      self.videoID ?: @"(nil)", pv,
                      [self valueForKey:@"totalSize"], [self valueForKey:@"downloadedSize"],

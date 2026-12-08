@@ -446,6 +446,13 @@ static void UYTFinalizationFailed(DownloadItem *item, uYouItem *media, NSString 
     UYTPatchWarn(@"[UYTFinalize] %@: %@", item.videoID, reason);
 }
 
+static dispatch_queue_t UYTAudioPrepareQueue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("uyt.audio.prepare", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+
 static void UYTHandOffDownload(DownloadItem *item, UYTFinalizationStep step, dispatch_block_t nativeCompletion) {
     if (!NSThread.isMainThread) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -459,32 +466,72 @@ static void UYTHandOffDownload(DownloadItem *item, UYTFinalizationStep step, dis
     NSUInteger previous = [objc_getAssociatedObject(media, UYTFinalizationStepsKey) unsignedIntegerValue];
     if (previous & step) return;
 
-    NSString *reason = nil;
-    @try {
-        NSString *audio = media.tmpAudioPath;
-        if (!UYTSizeOfFile(audio) || (step != UYTFinalizeAudio && !UYTSizeOfFile(media.tmpVideoPath))) {
-            reason = @"A downloaded stream is missing or empty";
-        } else if ([audio.pathExtension.lowercaseString isEqualToString:@"webm"]) {
-            NSString *m4a = [audio.stringByDeletingPathExtension stringByAppendingPathExtension:@"m4a"];
-            if (!uYouConvertWebmAudioToM4a(audio, m4a) || !UYTPointItemAtConvertedAudio(media, m4a)) {
-                reason = @"Could not prepare the downloaded audio";
-            }
-        }
+    NSString *audio = media.tmpAudioPath;
+    if (!UYTSizeOfFile(audio) || (step != UYTFinalizeAudio && !UYTSizeOfFile(media.tmpVideoPath))) {
+        UYTFinalizationFailed(item, media, @"A downloaded stream is missing or empty");
+        return;
+    }
 
-        if (!reason) {
-            objc_setAssociatedObject(media, UYTFinalizationStepsKey, @(previous | step), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            UYTPatchInfo(@"[UYTFinalize] handing %@ to uYou for step %lu", item.videoID, (unsigned long)step);
-            nativeCompletion();
-            return;
-        }
+    objc_setAssociatedObject(media, UYTFinalizationStepsKey, @(previous | step), OBJC_ASSOCIATION_RETAIN);
+    if ([audio.pathExtension.lowercaseString isEqualToString:@"webm"]) {
+        NSString *m4a = [audio.stringByDeletingPathExtension stringByAppendingPathExtension:@"m4a"];
+        media.isConverting = YES;
+        media.conversionInfoText = @"Preparing audio...";
+        [item updateProgress];
+        dispatch_block_t finish = [nativeCompletion copy];
+        dispatch_async(UYTAudioPrepareQueue(), ^{
+            BOOL converted = uYouConvertWebmAudioToM4a(audio, m4a);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (item.status == 3) {
+                    NSUInteger attempted = [objc_getAssociatedObject(media, UYTFinalizationStepsKey) unsignedIntegerValue];
+                    objc_setAssociatedObject(media, UYTFinalizationStepsKey, @(attempted & ~step), OBJC_ASSOCIATION_RETAIN);
+                    return;
+                }
+                @try {
+                    if (converted && UYTPointItemAtConvertedAudio(media, m4a)) {
+                        UYTPatchInfo(@"[UYTFinalize] handing %@ to uYou for step %lu", item.videoID, (unsigned long)step);
+                        finish();
+                        return;
+                    }
+                } @catch (NSException *exception) {
+                    UYTPatchWarn(@"[UYTFinalize] uYou completion exception %@ for %@", exception.name, item.videoID);
+                }
+                NSUInteger attempted = [objc_getAssociatedObject(media, UYTFinalizationStepsKey) unsignedIntegerValue];
+                objc_setAssociatedObject(media, UYTFinalizationStepsKey, @(attempted & ~step), OBJC_ASSOCIATION_RETAIN);
+                UYTFinalizationFailed(item, media, @"Could not prepare the downloaded audio");
+            });
+        });
+        return;
+    }
+
+    @try {
+        UYTPatchInfo(@"[UYTFinalize] handing %@ to uYou for step %lu", item.videoID, (unsigned long)step);
+        nativeCompletion();
+        return;
     } @catch (NSException *exception) {
         UYTPatchWarn(@"[UYTFinalize] uYou completion exception %@ for %@", exception.name, item.videoID);
-        reason = @"Could not finish processing the downloaded media";
     }
     NSUInteger attempted = [objc_getAssociatedObject(media, UYTFinalizationStepsKey) unsignedIntegerValue];
-    objc_setAssociatedObject(media, UYTFinalizationStepsKey, @(attempted & ~step), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UYTFinalizationFailed(item, media, reason);
+    objc_setAssociatedObject(media, UYTFinalizationStepsKey, @(attempted & ~step), OBJC_ASSOCIATION_RETAIN);
+    UYTFinalizationFailed(item, media, @"Could not finish processing the downloaded media");
 }
+
+// uYou.dylib's bundled MobileFFmpeg dispatches +executeAsync:withCallback: onto
+// dispatch_get_global_queue(0, 0), so two videos finishing together run C
+// ffmpeg_main concurrently and crash. Route both async entry points through a
+// single serial queue while keeping uYou's native callbacks untouched.
+@interface MobileFFmpeg : NSObject
++ (int)executeAsync:(NSString *)command withCallback:(id)delegate andDispatchQueue:(dispatch_queue_t)queue;
++ (int)executeWithArgumentsAsync:(NSArray *)arguments withCallback:(id)delegate andDispatchQueue:(dispatch_queue_t)queue;
+@end
+
+static dispatch_queue_t UYTMobileFFmpegQueue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("uyt.mobileffmpeg.serial", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+
 
 %hook DownloadsManager
 
@@ -1164,6 +1211,23 @@ static void UYUApplyUYouPivotItem(id bar, id renderer) {
 %end
 %end
 
+%group UYTMobileFFmpegSerialHook
+%hook MobileFFmpeg
++ (int)executeAsync:(NSString *)command withCallback:(id)delegate {
+    if ([self respondsToSelector:@selector(executeAsync:withCallback:andDispatchQueue:)]) {
+        return [self executeAsync:command withCallback:delegate andDispatchQueue:UYTMobileFFmpegQueue()];
+    }
+    return %orig;
+}
++ (int)executeWithArgumentsAsync:(NSArray *)arguments withCallback:(id)delegate {
+    if ([self respondsToSelector:@selector(executeWithArgumentsAsync:withCallback:andDispatchQueue:)]) {
+        return [self executeWithArgumentsAsync:arguments withCallback:delegate andDispatchQueue:UYTMobileFFmpegQueue()];
+    }
+    return %orig;
+}
+%end
+%end
+
 %ctor {
     // Load saved playback rate
     float savedRate = [[NSUserDefaults standardUserDefaults] floatForKey:@"uYouSavedPlaybackRate"];
@@ -1210,6 +1274,9 @@ static void UYUApplyUYouPivotItem(id bar, id renderer) {
     // kReplaceYTDownloadWithuYou toggle (that toggle only reroutes the button).
     UYTPatchInfo(@"[uYouPatches] arming gYouDownloadFixes (toggle=%d)", (int)IS_ENABLED(kReplaceYTDownloadWithuYou));
     %init(gYouDownloadFixes);
+    if (NSClassFromString(@"MobileFFmpeg")) {
+        %init(UYTMobileFFmpegSerialHook);
+    }
 
     // Speed fixes: only register when EVERY hooked selector exists on this
     // YouTube build, or respondsToSelector: lies and the next caller SIGABRTs.

@@ -38,7 +38,7 @@ typedef NS_ENUM(NSInteger, UYTRDErrorCode) {
 };
 
 static const NSUInteger kUYTRDDiskReadSize = 1024 * 1024;  // replay block handed to the client
-static const NSUInteger kUYTRDMaxRefreshMisses = 3;       // refresh answers without this exact stream
+static const NSUInteger kUYTRDMaxRefreshMisses = 2;       // refresh answers without this exact stream
 
 static NSTimeInterval UYTRDNow(void) { return [[NSDate date] timeIntervalSince1970]; }
 
@@ -559,7 +559,7 @@ static UYTRDTaskProgress *UYTRDProgressForTask(NSURLSessionTask *task, BOOL crea
         UYTRDTaskProgress *tp = objc_getAssociatedObject(task, kUYTRDTaskProgressKey);
         if (!tp && create) {
             tp = [UYTRDTaskProgress new];
-            objc_setAssociatedObject(task, kUYTRDTaskProgressKey, tp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(task, kUYTRDTaskProgressKey, tp, OBJC_ASSOCIATION_RETAIN);
         }
         return tp;
     }
@@ -886,6 +886,7 @@ static UYTResumableURLProtocol *UYTRDLoaderForTask(NSURLSessionTask *task) {
         [self failWith:UYTRDError(UYTRDErrorDisk, @"cannot trim download cache file")];
         return;
     }
+    BOOL hadCachedData = (keepEnd != fileSize || self.persisted > 0 || _doneSpans.n > 0);
 
     NSDictionary<NSString *, NSString *> *q = UYTRDQuery(self.currentURL);
     j[@"key"] = self.key;
@@ -899,7 +900,7 @@ static UYTResumableURLProtocol *UYTRDLoaderForTask(NSURLSessionTask *task) {
     j[@"clen"] = @(total);
     [j removeObjectForKey:@"complete"];
     self.journal = j;
-    [self checkpoint];
+    if (hadCachedData) [self checkpoint];
 
     if (!self.total) {
         [self failWith:UYTRDError(UYTRDErrorSourceChanged, @"stream length unknown")];
@@ -1380,7 +1381,8 @@ static UYTResumableURLProtocol *UYTRDLoaderForTask(NSURLSessionTask *task) {
 // parts go back on the work list) and look the stream up again.
 - (void)reresolve {
     if (self.refreshing) return;
-    if (++self.refreshesWithoutBytes > 4) {
+    NSUInteger maxRefreshes = (self.fetchedBytes == 0 && self.resumedBytes == 0) ? 1 : 4;
+    if (++self.refreshesWithoutBytes > maxRefreshes) {
         [self failWith:[NSError errorWithDomain:kUYTRDErrorDomain code:UYTRDErrorUnresolvable
                                       userInfo:@{NSLocalizedDescriptionKey: @"download link keeps expiring without delivering data",
                                                  @"sourceURL": self.currentURL}]];
@@ -1391,7 +1393,7 @@ static UYTResumableURLProtocol *UYTRDLoaderForTask(NSURLSessionTask *task) {
     self.refreshGeneration++;
     self.refreshMisses = 0;
     [self retireAllRequeue:YES];
-    [self checkpoint];
+    if (self.dirtyBytes) [self checkpoint];
     [self refreshLink];
 }
 
@@ -1452,7 +1454,7 @@ static UYTResumableURLProtocol *UYTRDLoaderForTask(NSURLSessionTask *task) {
                 if (++self.refreshMisses < kUYTRDMaxRefreshMisses) {
                     UYTDebugWarn(@"[UYTResumable] %@: %@ has no matching stream (%@) - trying another client",
                                  self.key, answered ?: @"client", sameItagOtherFile ? @"different encode" : @"quality missing");
-                    [self retryRefreshLater];
+                    [self refreshLink];
                     return;
                 }
                 [self failWith:UYTRDError(UYTRDErrorUnresolvable,
@@ -1657,6 +1659,10 @@ BOOL UYTResumableApplyProgress(id item) {
         if (![task isKindOfClass:[NSURLSessionTask class]]) return YES;
         UYTRDTaskProgress *tp = UYTRDProgressForTask(task, NO);
         if (!tp || !tp.managed || !tp.total) return YES;
+        if (![NSThread isMainThread]) {
+            dispatch_async(dispatch_get_main_queue(), ^{ UYTRDRefreshItemProgress(task); });
+            return NO;
+        }
         NSUInteger status = [[item valueForKey:@"status"] unsignedIntegerValue];
         id err = [item valueForKey:@"error"];
         if (err || (status != 1 && !tp.validated)) return YES;
@@ -1764,9 +1770,9 @@ void UYTResumableTrackTask(id item, NSURLSessionTask *task) {
     }
     @synchronized (gUYTRDTaskItems) { [gUYTRDTaskItems setObject:item forKey:task]; }
     // A (re)start by uYou or by us clears an earlier user stop and stale heal state.
-    objc_setAssociatedObject(item, kUYTRDUserStoppedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(item, kUYTRDUserStoppedKey, nil, OBJC_ASSOCIATION_RETAIN);
     if (objc_getAssociatedObject(item, kUYTRDHealingTaskKey) != task) {
-        objc_setAssociatedObject(item, kUYTRDHealingTaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(item, kUYTRDHealingTaskKey, nil, OBJC_ASSOCIATION_RETAIN);
     }
 }
 
@@ -1778,7 +1784,7 @@ id UYTResumableTrackedItem(NSURLSessionTask *task) {
 void UYTResumableNoteUserStopped(id item) {
     if (!item) return;
     UYTRDEnsureCoordinator();
-    objc_setAssociatedObject(item, kUYTRDUserStoppedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(item, kUYTRDUserStoppedKey, @YES, OBJC_ASSOCIATION_RETAIN);
     UYTRDOnMain(^{ [gUYTRDPendingItems removeObject:item]; });
 }
 
@@ -1851,7 +1857,7 @@ static void UYTRDRestartItem(id item) {
         ((void (*)(id, SEL))objc_msgSend)(item, @selector(createDownloadTask));
         @try { cur = [item valueForKey:@"downloadTask"]; } @catch (NSException *e) { cur = nil; }
         if ([cur isKindOfClass:[NSURLSessionTask class]]) {
-            objc_setAssociatedObject(item, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(item, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN);
             if (cur.state == NSURLSessionTaskStateSuspended) [cur resume];
         } else {
             UYTRDScheduleItemRestart(item, 0);
@@ -1865,7 +1871,7 @@ static void UYTRDRestartItem(id item) {
 static void UYTRDScheduleItemRestart(id item, NSTimeInterval forcedDelay) {
     UYTRDOnMain(^{
         NSUInteger tries = [objc_getAssociatedObject(item, kUYTRDRetryCountKey) unsignedIntegerValue];
-        objc_setAssociatedObject(item, kUYTRDRetryCountKey, @(tries + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(item, kUYTRDRetryCountKey, @(tries + 1), OBJC_ASSOCIATION_RETAIN);
         static const double delays[] = {2, 4, 8, 15, 30, 60};
         double delay = forcedDelay > 0 ? forcedDelay : delays[MIN(tries, (NSUInteger)5)];
         [gUYTRDPendingItems addObject:item];
@@ -1895,7 +1901,7 @@ static BOOL UYTRDStartHeal(id item, NSURLSessionTask *failedTask, NSURL *failedU
         UYTDebugErr(@"[UYTHeal] %@: giving up after %lu repairs (%@)", item, (unsigned long)heals, why);
         return NO;   // let uYou report it
     }
-    objc_setAssociatedObject(item, kUYTRDHealCountKey, @(heals + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(item, kUYTRDHealCountKey, @(heals + 1), OBJC_ASSOCIATION_RETAIN);
     NSString *vid = nil;
     @try { vid = [item valueForKey:@"videoID"]; } @catch (NSException *e) { vid = nil; }
     if (![vid isKindOfClass:[NSString class]] || !vid.length) return NO;
@@ -1910,33 +1916,33 @@ static BOOL UYTRDStartHeal(id item, NSURLSessionTask *failedTask, NSURL *failedU
     @synchronized (item) { snapshot = [excluded copy]; }
     UYTDebugWarn(@"[UYTHeal] %@ %@ leg failed (%@) - looking for a working source (repair %lu/%lu)",
                  vid, audio ? @"audio" : @"video", why, (unsigned long)(heals + 1), (unsigned long)kUYTRDMaxHeals);
-    objc_setAssociatedObject(item, kUYTRDHealingTaskKey, failedTask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(item, kUYTRDHealingTaskKey, failedTask, OBJC_ASSOCIATION_RETAIN);
     __weak id weakItem = item;
     UYTPipelineFindWorkingURL(vid, audio, want, snapshot, ^(NSURL *url, NSString *how, BOOL whole) {
         id strongItem = weakItem;
         if (!strongItem) return;
         if (objc_getAssociatedObject(strongItem, kUYTRDHealingTaskKey) == failedTask) {
-            objc_setAssociatedObject(strongItem, kUYTRDHealingTaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(strongItem, kUYTRDHealingTaskKey, nil, OBJC_ASSOCIATION_RETAIN);
         }
         if (UYTRDItemStopped(strongItem) || !UYTRDItemStillQueued(strongItem)) return;
         if ([strongItem valueForKey:@"downloadTask"] != failedTask) return;
         if (url) {
             objc_setAssociatedObject(strongItem, kUYTRDNextRequestKey, whole ? @"whole" : @"clean",
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                                     OBJC_ASSOCIATION_RETAIN);
             UYTDebugInfo(@"[UYTHeal] %@ %@ leg: downloading from byte zero with %@", vid, audio ? @"audio" : @"video", how);
             UYTPipelineForceRemoteURL(strongItem, url);
             UYTResumableRegisterDownloadURL(vid, url);
             UYTRDRestartItem(strongItem);
         } else if ([how isEqualToString:@"network"]) {
             // Offline right now: a repair attempt should not be used up.
-            objc_setAssociatedObject(strongItem, kUYTRDHealCountKey, @(heals), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(strongItem, kUYTRDHealCountKey, @(heals), OBJC_ASSOCIATION_RETAIN);
             UYTRDScheduleItemRestart(strongItem, 0);
         } else {
             UYTDebugErr(@"[UYTHeal] %@ %@ leg: %@", vid, audio ? @"audio" : @"video", how);
             NSString *reason = [NSString stringWithFormat:@"%@. %@", why, how];
             NSError *result = [NSError errorWithDomain:kUYTRDErrorDomain code:UYTRDErrorUnresolvable
                                             userInfo:@{NSLocalizedDescriptionKey: reason, NSUnderlyingErrorKey: failure}];
-            objc_setAssociatedObject(strongItem, kUYTRDLastFailureKey, result, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(strongItem, kUYTRDLastFailureKey, result, OBJC_ASSOCIATION_RETAIN);
             reportFailure(result);
         }
     });
@@ -1964,9 +1970,9 @@ BOOL UYTResumableHandleTaskCompletion(NSURLSessionTask *task, NSError *error,
                 // AF already moved the finished file into place before this
                 // callback, so the cached copy is no longer needed.
                 UYTRDRemoveIdleEntry(UYTRDKeyForURL(url));
-                objc_setAssociatedObject(item, kUYTRDLastFailureKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                objc_setAssociatedObject(item, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                objc_setAssociatedObject(item, kUYTRDHealCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(item, kUYTRDLastFailureKey, nil, OBJC_ASSOCIATION_RETAIN);
+                objc_setAssociatedObject(item, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN);
+                objc_setAssociatedObject(item, kUYTRDHealCountKey, nil, OBJC_ASSOCIATION_RETAIN);
             }
             return NO;
         }
@@ -1992,13 +1998,13 @@ BOOL UYTResumableHandleTaskCompletion(NSURLSessionTask *task, NSError *error,
             return YES;
         }
         NSError *failure = error ?: UYTRDError(UYTRDErrorUnresolvable, [NSString stringWithFormat:@"HTTP %ld", (long)st]);
-        objc_setAssociatedObject(item, kUYTRDLastFailureKey, failure, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(item, kUYTRDLastFailureKey, failure, OBJC_ASSOCIATION_RETAIN);
         if ([error.domain isEqualToString:kUYTRDErrorDomain] && error.code == UYTRDErrorRangeRejected &&
             ![objc_getAssociatedObject(task, kUYTRDWholeTaskKey) boolValue]) {
             NSURL *source = error.userInfo[@"sourceURL"] ?: url;
             UYTRDOnMain(^{
                 if (UYTRDItemStopped(item) || !UYTRDItemStillQueued(item) || [item valueForKey:@"downloadTask"] != task) return;
-                objc_setAssociatedObject(item, kUYTRDNextRequestKey, @"whole", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(item, kUYTRDNextRequestKey, @"whole", OBJC_ASSOCIATION_RETAIN);
                 UYTPipelineForceRemoteURL(item, source);
                 UYTDebugInfo(@"[UYTHeal] restarting %@ as a full request after range rejection", [item valueForKey:@"videoID"]);
                 UYTRDRestartItem(item);
@@ -2141,6 +2147,26 @@ static void UYTRDCollectGarbage(void) {
 }
 %end
 
+@interface UYTRDTaskBox : NSObject
+@property (atomic, weak) NSURLSessionTask *task;
+@end
+@implementation UYTRDTaskBox
+@end
+
+// DownloadItem's totalSize/downloadedSize/speed properties are nonatomic strong.
+// AFNetworking fires its progress block on a background session queue; wrap it
+// so managed tasks use our main-thread progress path and non-managed tasks
+// update DownloadItem on the main thread too.
+static void (^UYTRDWrapProgress(void (^progress)(NSProgress *), UYTRDTaskBox *box))(NSProgress *) {
+    if (!progress) return nil;
+    void (^orig)(NSProgress *) = [progress copy];
+    return ^(NSProgress *p) {
+        NSURLSessionTask *t = box.task;
+        if (t && UYTRDProgressForTask(t, NO).managed) return;
+        UYTRDOnMain(^{ orig(p); });
+    };
+}
+
 %hook AFURLSessionManager
 - (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)request
                                              progress:(void (^)(NSProgress *))progress
@@ -2165,16 +2191,28 @@ static void UYTRDCollectGarbage(void) {
         }
         request = download;
     }
-    NSURLSessionDownloadTask *task = %orig(request, progress, destination, completion);
+    UYTRDTaskBox *box = [UYTRDTaskBox new];
+    NSURLSessionDownloadTask *task = %orig(request, UYTRDWrapProgress(progress, box), destination, completion);
+    box.task = task;
     if (item && task) {
         if (restart) {
-            objc_setAssociatedObject(item, kUYTRDNextRequestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(item, kUYTRDNextRequestKey, nil, OBJC_ASSOCIATION_RETAIN);
             if ([restart isEqualToString:@"whole"] && UYTRDIsMediaURL(request.URL)) {
-                objc_setAssociatedObject(task, kUYTRDWholeTaskKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(task, kUYTRDWholeTaskKey, @YES, OBJC_ASSOCIATION_RETAIN);
             }
         }
         UYTResumableTrackTask(item, task);
     }
+    return task;
+}
+
+- (NSURLSessionDownloadTask *)downloadTaskWithResumeData:(NSData *)resumeData
+                                                progress:(void (^)(NSProgress *))progress
+                                             destination:(NSURL *(^)(NSURL *, NSURLResponse *))destination
+                                       completionHandler:(void (^)(NSURLResponse *, NSURL *, NSError *))completion {
+    UYTRDTaskBox *box = [UYTRDTaskBox new];
+    NSURLSessionDownloadTask *task = %orig(resumeData, UYTRDWrapProgress(progress, box), destination, completion);
+    box.task = task;
     return task;
 }
 %end
@@ -2194,9 +2232,9 @@ static void UYTRDCollectGarbage(void) {
     id item = [self downloadItemForIdentifier:identifier];
     if ([[item valueForKey:@"status"] unsignedIntegerValue] == 6) {
         NSError *failure = [item valueForKey:@"error"] ?: UYTRDError(UYTRDErrorUnresolvable, @"previous download failed");
-        objc_setAssociatedObject(item, kUYTRDLastFailureKey, failure, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(item, kUYTRDHealCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(item, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(item, kUYTRDLastFailureKey, failure, OBJC_ASSOCIATION_RETAIN);
+        objc_setAssociatedObject(item, kUYTRDHealCountKey, nil, OBJC_ASSOCIATION_RETAIN);
+        objc_setAssociatedObject(item, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN);
         @synchronized (item) { [UYTPipelineExcludedSourcesForItem(item) removeAllObjects]; }
     }
     %orig;
@@ -2222,16 +2260,16 @@ static void UYTRDCollectGarbage(void) {
         NSError *lastFailure = objc_getAssociatedObject(self, kUYTRDLastFailureKey);
         BOOL retryFailed = lastFailure != nil && vid.length > 0;
         if (retryFailed) {
-            objc_setAssociatedObject(self, kUYTRDLastFailureKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(self, kUYTRDHealCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(self, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, kUYTRDLastFailureKey, nil, OBJC_ASSOCIATION_RETAIN);
+            objc_setAssociatedObject(self, kUYTRDHealCountKey, nil, OBJC_ASSOCIATION_RETAIN);
+            objc_setAssociatedObject(self, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN);
             @synchronized (self) { [UYTPipelineExcludedSourcesForItem(self) removeAllObjects]; }
             UYTPipelineForceRemoteURL(self, UYTRDFreshSourceURL());
             if (task && (task.state == NSURLSessionTaskStateRunning ||
                          task.state == NSURLSessionTaskStateCanceling ||
                          task.state == NSURLSessionTaskStateSuspended)) {
                 if (task.state != NSURLSessionTaskStateCanceling) [task cancel];
-                objc_setAssociatedObject(self, kUYTRDNextRequestKey, @"fresh", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(self, kUYTRDNextRequestKey, @"fresh", OBJC_ASSOCIATION_RETAIN);
                 UYTRDScheduleItemRestart(self, 0.25);
                 return;
             }
@@ -2275,7 +2313,7 @@ static void UYTRDCollectGarbage(void) {
                                                   usingBlock:^(NSNotification *note) {
         UYTRDWakeAllLoaders();
         for (id pending in gUYTRDPendingItems.allObjects) {
-            objc_setAssociatedObject(pending, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(pending, kUYTRDRetryCountKey, nil, OBJC_ASSOCIATION_RETAIN);
             UYTRDRestartItem(pending);
         }
     }];

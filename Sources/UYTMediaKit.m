@@ -152,6 +152,13 @@ static NSString *UYTFFUnavailableReason(void) {
     return UYTFFLoadFailure ?: @"no ffmpeg frameworks found in any search root";
 }
 
+static NSObject *UYTFFRunLock(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+
 BOOL UYTFFRun(NSArray<NSString *> *arguments) {
     UYTFFProbe();
 
@@ -175,6 +182,7 @@ BOOL UYTFFRun(NSArray<NSString *> *arguments) {
     id session = nil;
     NSString *detail = nil;
 
+    @synchronized (UYTFFRunLock()) {
     @try {
         if (isKitNext) {
             session = ((id (*)(id, SEL, NSArray *))objc_msgSend)(
@@ -242,6 +250,7 @@ BOOL UYTFFRun(NSArray<NSString *> *arguments) {
     } @catch (NSException *e) {
         UYTDebugErr(@"[uYouPatches] ffmpeg threw while running: %@ (%@)", command, e);
         return NO;
+    }
     }
 
     if (ok) {
