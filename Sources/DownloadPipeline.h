@@ -44,4 +44,17 @@ void UYTRegisterRemoteURLForVideoID(NSString * _Nullable vid, NSString * _Nullab
 
 void UYTRefreshResolvedURLsForVideo(NSString * _Nullable vid);
 
+/// How YouTube's media server answered a request for a googlevideo URL. A
+/// 401/403/410 means links from the innertube client that issued the URL
+/// (its c= parameter) are refused right now - typically that client needs a
+/// GVS PO token - so the client is put in cooldown and the next resolve
+/// rotates to another one. 200/206 marks the client as working.
+void UYTPipelineReportMediaStatus(NSURL * _Nullable mediaURL, NSInteger httpStatus);
+
+/// User-Agent of the innertube client that issued this media URL, or nil.
+NSString * _Nullable UYTPipelineUserAgentForMediaURL(NSURL * _Nullable mediaURL);
+
+/// The innertube client name (c= parameter) of a media URL, or nil.
+NSString * _Nullable UYTPipelineClientNameForMediaURL(NSURL * _Nullable mediaURL);
+
 NS_ASSUME_NONNULL_END
