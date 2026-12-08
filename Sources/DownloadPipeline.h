@@ -69,9 +69,9 @@ NSMutableSet<NSString *> * _Nullable UYTPipelineExcludedSourcesForItem(id _Nulla
 BOOL UYTPipelineItemIsAudioLeg(id _Nullable item);
 
 /// Find a source for one leg that YouTube really serves right now: rotates
-/// innertube clients, probes each candidate with a 1 KB Range request, falls
-/// back from the asked itag to other streams / muxed streams, and finally to
-/// the player's SABR stream. Calls back on the main queue; url is nil when
+/// innertube clients, probes the head and tail of adaptive streams, then tries
+/// the player's SABR stream and progressive muxed streams. Calls back on
+/// the main queue; url is nil when
 /// nothing works ("network" in how = offline, retry later).
 void UYTPipelineFindWorkingURL(NSString *vid, BOOL audio, NSInteger wantItag, NSSet<NSString *> * _Nullable excluded,
                                void (^done)(NSURL * _Nullable url, NSString *how));

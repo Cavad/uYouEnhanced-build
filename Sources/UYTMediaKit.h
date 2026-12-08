@@ -20,6 +20,7 @@ BOOL UYTFFRun(NSArray<NSString *> *arguments);
 BOOL UYTFileLooksLikeWebm(NSString *path);
 
 BOOL UYTFFConvertWebmAudioToM4a(NSString *webmPath, NSString *m4aPath);
+BOOL UYTFFExtractMP4AudioToM4a(NSString *mp4Path, NSString *m4aPath);
 
 BOOL UYTFFRemuxVideoAudioToMP4(NSString *videoPath, NSString *audioPath, NSString *outputPath);
 

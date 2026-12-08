@@ -371,6 +371,19 @@ BOOL UYTFFConvertWebmAudioToM4a(NSString *webmPath, NSString *m4aPath) {
     return NO;
 }
 
+BOOL UYTFFExtractMP4AudioToM4a(NSString *mp4Path, NSString *m4aPath) {
+    if (!UYTInputIsUsable(mp4Path) || !m4aPath.length) return NO;
+    BOOL ok = UYTFFRun(@[
+        @"-i", UYTFFFile(mp4Path),
+        @"-map", @"0:a:0",
+        @"-c:a", @"copy",
+        @"-y", UYTFFFile(m4aPath),
+    ]);
+    if (ok && UYTOutputIsUsable(m4aPath)) return YES;
+    [[NSFileManager defaultManager] removeItemAtPath:m4aPath error:nil];
+    return NO;
+}
+
 BOOL UYTFFRemuxVideoAudioToMP4(NSString *videoPath, NSString *audioPath, NSString *outputPath) {
     if (!UYTInputIsUsable(videoPath) || !UYTInputIsUsable(audioPath)) {
         UYTDebugWarn(@"[uYouPatches] remux skipped: unusable input video=%@ audio=%@",

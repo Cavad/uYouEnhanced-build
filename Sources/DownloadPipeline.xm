@@ -4,6 +4,7 @@
 #import "DownloadPipeline.h"
 #import "UYTFileSize.h"
 #import "UYTResumableDownloads.h"
+#import "UYTMediaKit.h"
 #import "UYTSABR.h"
 #import <objc/message.h>
 #import <UIKit/UIKit.h>
@@ -24,7 +25,8 @@
 @property (nonatomic, strong) NSString *videoID;
 @property (nonatomic, strong) NSString *filePath;
 @property (nonatomic, strong) NSString *cachedPath;
-- (void)setRemoteURL:(NSURL *)url;
+@property (nonatomic, strong) NSString *downloadIdentifier;
+@property (nonatomic, strong) NSURL *remoteURL;
 @end
 
 static NSString * const UYTInnertubeURL = @"https://www.youtube.com/youtubei/v1/player?key=AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc";
@@ -187,6 +189,13 @@ static NSArray<NSDictionary *> *UYTClientProfiles(void) {
                   [UYTIOSVersion() stringByReplacingOccurrencesOfString:@"." withString:@"_"]],
               @"make": @"Apple", @"model": @"iPhone",
               @"osName": @"iPhone", @"osVersion": UYTIOSVersion()},
+
+            // This release serves itag 18 on videos where the older Android
+            // client only returns adaptive URLs. Use it for the muxed fallback.
+            @{@"name": @"ANDROID", @"version": @"20.45.36",
+              @"ua": @"com.google.android.youtube/20.45.36 (Linux; U; Android 15; SM-S928B Build/BP1A.250305.009; en_US)",
+              @"make": @"samsung", @"model": @"SM-S928B",
+              @"osName": @"Android", @"osVersion": @"15", @"muxedOnly": @YES},
         ];
 
         NSMutableArray *built = [NSMutableArray arrayWithCapacity:rows.count];
@@ -195,6 +204,7 @@ static NSArray<NSDictionary *> *UYTClientProfiles(void) {
                 @"name": r[@"name"],
                 @"version": r[@"version"],
                 @"userAgent": r[@"ua"],
+                @"muxedOnly": r[@"muxedOnly"] ?: @NO,
                 @"context": @{
                     @"context": @{@"client": @{
                         @"clientName": r[@"name"],
@@ -290,17 +300,23 @@ static BOOL UYTClientInCooldown(int idx) {
 // Rotation order: the client that worked last goes first, then every client
 // that is not in cooldown, then - only when nothing else is left - the ones
 // still cooling down. Degraded clients are kept, just pushed to the back.
-static NSArray<NSNumber *> *UYTClientOrder(void) {
-    NSInteger count = (NSInteger)UYTClientProfiles().count;
+static NSArray<NSNumber *> *UYTClientOrder(BOOL muxed) {
+    NSArray<NSDictionary *> *profiles = UYTClientProfiles();
+    NSInteger count = (NSInteger)profiles.count;
     NSMutableArray<NSNumber *> *ready = [NSMutableArray array];
     NSMutableArray<NSNumber *> *cooling = [NSMutableArray array];
 
     int lastGood = UYTLastGoodClientIndex();
     // A last-good client that has since been penalised goes to the cooling
     // list like any other, instead of being retried first forever.
-    BOOL lastGoodUsable = lastGood >= 0 && lastGood < count && !UYTClientInCooldown(lastGood);
+    BOOL lastGoodUsable = lastGood >= 0 && lastGood < count && !UYTClientInCooldown(lastGood) &&
+                          ![profiles[lastGood][@"muxedOnly"] boolValue];
     if (lastGoodUsable) [ready addObject:@(lastGood)];
     for (NSInteger i = 0; i < count; i++) {
+        if ([profiles[i][@"muxedOnly"] boolValue]) {
+            if (muxed) [ready insertObject:@(i) atIndex:0];
+            continue;
+        }
         if (lastGoodUsable && i == lastGood) continue;
         if (UYTClientInCooldown((int)i)) [cooling addObject:@(i)];
         else [ready addObject:@(i)];
@@ -421,7 +437,8 @@ static NSArray<NSNumber *> *UYTClientOrder(void) {
                     [streams isKindOfClass:[NSArray class]] ? streams : @[],
                     [muxed isKindOfClass:[NSArray class]] ? muxed : @[]
                 };
-                for (int li = 0; li < 2; li++) {
+                BOOL muxedOnly = [[self clientProfileForIndex:idx][@"muxedOnly"] boolValue];
+                for (int li = muxedOnly ? 1 : 0; li < 2; li++) {
                     for (NSDictionary *f in lists[li]) {
                         if (![f isKindOfClass:[NSDictionary class]]) continue;
                         NSString *u = f[@"url"];
@@ -429,6 +446,7 @@ static NSArray<NSNumber *> *UYTClientOrder(void) {
                             [out addObject:UYTStreamFormatFromDict(f, u, li == 1)];
                             continue;
                         }
+                        if (muxedOnly) continue;
                         NSString *cipher = f[@"signatureCipher"] ?: f[@"cipher"];
                         if ([cipher isKindOfClass:[NSString class]] && cipher.length) {
                             [ciphered addObject:f];
@@ -537,7 +555,7 @@ static NSArray<NSNumber *> *UYTClientOrder(void) {
                    completion:(void (^)(NSArray<UYTStreamFormat *> *, NSError *))completion {
     (void)isShorts;
     // Order is recomputed per call, so a retry lands on a different client.
-    NSArray<NSNumber *> *order = UYTClientOrder();
+    NSArray<NSNumber *> *order = UYTClientOrder(NO);
     UYTDebugInfo(@"[UYTPipeline] resolving %@ via clients: %@", videoID,
                  [order componentsJoinedByString:@", "]);
     [self attempt:0 order:order onVideo:videoID progress:progress completion:completion lastError:nil];
@@ -680,15 +698,20 @@ static NSArray<NSNumber *> *UYTClientIndicesForMediaURL(NSURL *url) {
     NSString *c = UYTPipelineClientNameForMediaURL(url);
     if (!c.length) return exact;
     NSString *cver = nil;
+    NSString *itag = nil;
     NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
     for (NSURLQueryItem *q in comps.queryItems ?: @[]) {
         if ([q.name isEqualToString:@"cver"]) cver = q.value;
+        if ([q.name isEqualToString:@"itag"]) itag = q.value;
     }
     NSArray<NSDictionary *> *profiles = UYTClientProfiles();
     for (NSUInteger i = 0; i < profiles.count; i++) {
         if (![profiles[i][@"name"] isEqualToString:c]) continue;
         [byName addObject:@(i)];
         if (cver.length && [profiles[i][@"version"] isEqualToString:cver]) [exact addObject:@(i)];
+        else if (!cver.length && [itag isEqualToString:@"18"] && [profiles[i][@"muxedOnly"] boolValue]) {
+            [exact addObject:@(i)];
+        }
     }
     return exact.count ? exact : byName;
 }
@@ -1110,7 +1133,13 @@ NSMutableSet<NSString *> *UYTPipelineExcludedSourcesForItem(id item) {
 BOOL UYTPipelineItemIsAudioLeg(id item) {
     if (!item) return NO;
     NSNumber *leg = objc_getAssociatedObject(item, UYTDownloadItemAudioLegKey);
-    return [leg isKindOfClass:[NSNumber class]] && leg.boolValue;
+    if (![leg isKindOfClass:[NSNumber class]]) {
+        DownloadItem *download = item;
+        NSInteger storedLeg = UYTLegFromName(download.downloadIdentifier);
+        if (storedLeg < 0) storedLeg = UYTLegFromName(download.filePath);
+        return storedLeg == 1;
+    }
+    return leg.boolValue;
 }
 
 static NSArray<UYTStreamFormat *> *UYTStoredFormats(NSString *vid) {
@@ -1146,7 +1175,7 @@ static NSArray<UYTStreamFormat *> *UYTCandidateFormatsEx(NSArray<UYTStreamFormat
         if (wantItag > 0 && f.itag == wantItag && f.qualityLabel.length) wantLabel = f.qualityLabel;
         if (!f.url.length) continue;
         NSURL *u = [NSURL URLWithString:f.url];
-        if (!u) continue;
+        if (!UYTResumableCanLoadURL(u)) continue;
         if (excluded.count && [excluded containsObject:UYTPipelineSourceKeyForURL(u)]) continue;
         [usable addObject:f];
     }
@@ -1166,7 +1195,8 @@ static NSArray<UYTStreamFormat *> *UYTCandidateFormatsEx(NSArray<UYTStreamFormat
         for (UYTStreamFormat *f in legOnly) if (wantItag > 0 && f.itag == wantItag) add(f);
         for (UYTStreamFormat *f in best) add(f);
     } else {
-        for (UYTStreamFormat *f in (adaptive ? usable : @[])) if (wantItag > 0 && f.itag == wantItag) add(f);
+        NSArray<UYTStreamFormat *> *exactMatches = adaptive && muxedToo ? usable : legOnly;
+        for (UYTStreamFormat *f in exactMatches) if (wantItag > 0 && f.itag == wantItag) add(f);
         if (wantLabel.length) for (UYTStreamFormat *f in best) if ([f.qualityLabel isEqualToString:wantLabel]) add(f);
         NSInteger wantH = wantLabel.length ? [wantLabel integerValue] : 0;
         NSArray<UYTStreamFormat *> *byNearness = [best sortedArrayUsingComparator:^NSComparisonResult(UYTStreamFormat *a, UYTStreamFormat *b) {
@@ -1254,7 +1284,10 @@ static void UYTProbeMediaURL(NSURL *url, void (^done)(NSInteger status)) {
     probeOnce(0, ^(NSInteger head) {
         unsigned long long clen = strtoull([UYTURLParam(url, @"clen") ?: @"0" UTF8String], NULL, 10);
         if ((head != 200 && head != 206) || clen <= 4096) { done(head); return; }
-        probeOnce(clen - 1024, done);
+        probeOnce(clen - 1024, ^(NSInteger tail) {
+            // A 200 to a nonzero range returned bytes from the start.
+            done(tail == 200 ? 416 : tail);
+        });
     });
 }
 
@@ -1284,15 +1317,20 @@ static void UYTProbeRange(NSURL *url, unsigned long long from, void (^done)(NSIn
 static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutableSet<NSString *> *excluded,
                          NSUInteger phase, void (^done)(NSURL *url, NSString *how));
 
-static void UYTProbeCandidates(NSString *vid, BOOL audio, NSInteger wantItag, NSMutableSet<NSString *> *excluded,
-                               NSArray<UYTStreamFormat *> *cands, NSUInteger i, NSUInteger phase,
-                               void (^done)(NSURL *url, NSString *how)) {
+static void UYTProbeCandidates(NSString *vid, BOOL audio, NSMutableSet<NSString *> *excluded,
+                               NSArray<UYTStreamFormat *> *cands, NSUInteger i,
+                               void (^done)(NSURL *url, NSString *how), dispatch_block_t exhausted) {
     if (i >= cands.count || i >= 10) {
-        UYTHealPhase(vid, audio, wantItag, excluded, phase + 1, done);
+        exhausted();
         return;
     }
     UYTStreamFormat *f = cands[i];
     NSURL *u = [NSURL URLWithString:f.url];
+    NSString *source = UYTPipelineSourceKeyForURL(u);
+    if ([excluded containsObject:source]) {
+        UYTProbeCandidates(vid, audio, excluded, cands, i + 1, done, exhausted);
+        return;
+    }
     UYTProbeMediaURL(u, ^(NSInteger st) {
         UYTDebugInfo(@"[UYTHeal] %@ %@ probe %@ via %@ -> %ld", vid, audio ? @"audio" : @"video", UYTFormatDesc(f),
                      UYTPipelineClientNameForMediaURL(u) ?: @"?", (long)st);
@@ -1307,33 +1345,36 @@ static void UYTProbeCandidates(NSString *vid, BOOL audio, NSInteger wantItag, NS
             return;
         }
         if (st == 401 || st == 403 || st == 410) UYTPipelineReportMediaStatus(u, st);
-        [excluded addObject:UYTPipelineSourceKeyForURL(u)];
-        UYTProbeCandidates(vid, audio, wantItag, excluded, cands, i + 1, phase, done);
+        [excluded addObject:source];
+        UYTProbeCandidates(vid, audio, excluded, cands, i + 1, done, exhausted);
     });
 }
 
-static void UYTFetchUntilMuxed(NSString *vid, int idx, void (^then)(void)) {
-    if (idx >= (int)UYTClientProfiles().count) { then(); return; }
-    [UYTDownloadPipeline tryClient:idx onVideo:vid progress:nil completion:^(NSArray<UYTStreamFormat *> *formats, NSError *error) {
-        BOOL gotMuxed = NO;
-        NSMutableArray<UYTStreamFormat *> *merged = [NSMutableArray arrayWithArray:UYTStoredFormats(vid) ?: @[]];
-        NSMutableSet<NSString *> *seen = [NSMutableSet set];
-        for (UYTStreamFormat *f in merged) if (f.url) [seen addObject:f.url];
-        for (UYTStreamFormat *f in formats ?: @[]) {
-            if (f.hasAudio && f.hasVideo && f.url.length) gotMuxed = YES;
-            if (f.url && ![seen containsObject:f.url]) { [merged insertObject:f atIndex:0]; [seen addObject:f.url]; }
+static void UYTHealWithMuxed(NSString *vid, BOOL audio, NSMutableSet<NSString *> *excluded,
+                             NSArray<NSNumber *> *order, NSUInteger attempt, void (^done)(NSURL *url, NSString *how)) {
+    if (attempt >= order.count) {
+        done(nil, @"no working adaptive, SABR, or muxed source");
+        return;
+    }
+    // Fetch fresh progressive URLs and keep searching if all of one client's
+    // URLs are excluded or fail the probe. Cooldowns reflect adaptive refusals.
+    [UYTDownloadPipeline tryClient:order[attempt].intValue onVideo:vid progress:nil completion:^(NSArray<UYTStreamFormat *> *formats, NSError *error) {
+        if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorNotConnectedToInternet) {
+            done(nil, @"network");
+            return;
         }
-        if (merged.count) UYTResolvedEntrySet(vid, @"formats", merged);
-        if (gotMuxed) then();
-        else UYTFetchUntilMuxed(vid, idx + 1, then);
+        NSArray<UYTStreamFormat *> *cands = UYTCandidateFormatsEx(formats ?: @[], audio, 0, excluded, NO, YES);
+        UYTProbeCandidates(vid, audio, excluded, cands, 0, done, ^{
+            UYTHealWithMuxed(vid, audio, excluded, order, attempt + 1, done);
+        });
     }];
 }
 
 static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutableSet<NSString *> *excluded,
                          NSUInteger phase, void (^done)(NSURL *url, NSString *how)) {
     if (phase == 2) {
-        if (!UYTSABRHasValidCaptureForVideoID(vid)) {
-            UYTDebugInfo(@"[UYTHeal] %@: no SABR capture for this video (not playing) - skipping to muxed", vid);
+        if ([excluded containsObject:@"sabr"] || !UYTSABRHasValidCaptureForVideoID(vid)) {
+            UYTDebugInfo(@"[UYTHeal] %@: no usable SABR capture - trying muxed streams", vid);
             UYTHealPhase(vid, audio, wantItag, excluded, 3, done);
             return;
         }
@@ -1351,44 +1392,34 @@ static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutabl
         });
         return;
     }
-    if (phase > 3) {
-        done(nil, @"no working source (every link is cut off and no SABR capture)");
-        return;
-    }
-    BOOL muxedPhase = (phase == 3);
-    void (^withFormats)(NSArray<UYTStreamFormat *> *) = ^(NSArray<UYTStreamFormat *> *formats) {
-        NSArray<UYTStreamFormat *> *cands = UYTCandidateFormatsEx(formats ?: @[], audio, wantItag, excluded,
-                                                                  !muxedPhase, muxedPhase);
-        UYTDebugInfo(@"[UYTHeal] %@ phase %lu: %lu %@ %@ candidates", vid, (unsigned long)phase,
-                     (unsigned long)cands.count, muxedPhase ? @"muxed" : @"adaptive", audio ? @"audio" : @"video");
-        UYTProbeCandidates(vid, audio, wantItag, excluded, cands, 0, phase, done);
-    };
-    NSArray<UYTStreamFormat *> *stored = UYTStoredFormats(vid);
-    if (muxedPhase) {
-        BOOL haveMuxed = NO;
-        for (UYTStreamFormat *f in stored ?: @[]) if (f.hasAudio && f.hasVideo && f.url.length) { haveMuxed = YES; break; }
-        if (haveMuxed) { withFormats(stored); return; }
-        // No client asked so far offered a muxed stream (iOS never does): ask
-        // every client in table order, ignoring cooldowns, until one does.
-        UYTFetchUntilMuxed(vid, 0, ^{ withFormats(UYTStoredFormats(vid) ?: @[]); });
+    if (phase == 3) {
+        UYTHealWithMuxed(vid, audio, excluded, UYTClientOrder(YES), 0, done);
         return;
     }
     // Re-ask innertube: refused clients are in cooldown, so the rotation hands
     // out links from another one.
     [UYTDownloadPipeline fetchFormatsForVideoID:vid isShorts:NO progress:nil
                                      completion:^(NSArray<UYTStreamFormat *> *formats, NSError *error) {
-        // Keep everything seen during this repair: streams differ per client
-        // (only ANDROID offers the muxed itag 18, iOS never does), and the
-        // rotation may hand back a client whose list lacks what a later phase
-        // needs. Newest first, de-duplicated by URL.
+        // The clients offer different adaptive formats. Keep the newest
+        // URLs first and retain other formats seen during the repair.
         NSMutableArray<UYTStreamFormat *> *merged = [NSMutableArray arrayWithArray:formats ?: @[]];
         NSMutableSet<NSString *> *seen = [NSMutableSet set];
         for (UYTStreamFormat *f in merged) if (f.url) [seen addObject:f.url];
         for (UYTStreamFormat *f in UYTStoredFormats(vid) ?: @[]) {
             if (f.url && ![seen containsObject:f.url]) { [merged addObject:f]; [seen addObject:f.url]; }
         }
+        if (!merged.count && [error.domain isEqualToString:NSURLErrorDomain] &&
+            error.code == NSURLErrorNotConnectedToInternet) {
+            done(nil, @"network");
+            return;
+        }
         if (merged.count) UYTResolvedEntrySet(vid, @"formats", merged);
-        withFormats(merged);
+        NSArray<UYTStreamFormat *> *cands = UYTCandidateFormatsEx(merged, audio, wantItag, excluded, YES, NO);
+        UYTDebugInfo(@"[UYTHeal] %@ phase %lu: %lu adaptive %@ candidates", vid, (unsigned long)phase,
+                     (unsigned long)cands.count, audio ? @"audio" : @"video");
+        UYTProbeCandidates(vid, audio, excluded, cands, 0, done, ^{
+            UYTHealPhase(vid, audio, wantItag, excluded, phase + 1, done);
+        });
     }];
 }
 
@@ -1410,29 +1441,72 @@ void UYTPipelineForceRemoteURL(id item, NSURL *url) {
     } @catch (NSException *e) {}
 }
 
-// Where uYou's own bytes land (or fail): AF reports every task outcome here.
-// Without this the tweak could not tell "task failed" from "task still going".
+static void *UYTDownloadResultErrorKey = &UYTDownloadResultErrorKey;
+
+static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
+    NSString *host = url.host.lowercaseString;
+    return [host isEqualToString:@"googlevideo.com"] || [host hasSuffix:@".googlevideo.com"];
+}
+
 %hook AFURLSessionManagerTaskDelegate
+
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task
+ didFinishDownloadingToURL:(NSURL *)location {
+    NSURL *url = task.originalRequest.URL ?: task.currentRequest.URL;
+    DownloadItem *item = UYTIsGoogleVideoDownload(url) ? UYTResumableTrackedItem(task) : nil;
+    if (item && [task.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        NSInteger status = ((NSHTTPURLResponse *)task.response).statusCode;
+        if (status >= 400) return;   // AF would move the HTTP error body to the media destination.
+    }
+    BOOL muxedAudio = item && (UYTPipelineItemIsAudioLeg(item) || UYTIsAudioOnly(item.videoID)) &&
+        ([UYTURLItag(url) isEqualToString:@"18"] || [UYTURLParam(url, @"mime") hasPrefix:@"video/"]);
+    if (!muxedAudio) {
+        %orig;
+        return;
+    }
+
+    // The audio slot can have a .webm name even when its bytes are M4A.
+    // Extract AAC here so uYou's metadata and merge paths receive audio only.
+    NSString *name = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"m4a"];
+    NSString *output = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+    if (!UYTFFExtractMP4AudioToM4a(location.path, output)) {
+        NSError *error = [NSError errorWithDomain:@"UYTDownload" code:-1
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Could not extract audio from the fallback stream"}];
+        objc_setAssociatedObject(task, UYTDownloadResultErrorKey, error, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    UYTDebugInfo(@"[UYTPipeline] extracted audio from muxed itag=%@ for %@", UYTURLItag(url), item.videoID);
+    %orig(session, task, [NSURL fileURLWithPath:output]);
+    [[NSFileManager defaultManager] removeItemAtPath:output error:nil];
+}
+
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    error = error ?: objc_getAssociatedObject(task, UYTDownloadResultErrorKey);
     @try {
         NSURL *url = task.originalRequest.URL ?: task.currentRequest.URL;
-        if ([url.host containsString:@"googlevideo.com"]) {
+        if (UYTIsGoogleVideoDownload(url)) {
             NSInteger status = 0;
             if ([task.response isKindOfClass:[NSHTTPURLResponse class]]) {
                 status = [(NSHTTPURLResponse *)task.response statusCode];
             }
             long long got = task.countOfBytesReceived;
             long long expected = task.countOfBytesExpectedToReceive;
+            BOOL tracked = UYTResumableTrackedItem(task) != nil;
+            if (!error && tracked && status >= 400) {
+                NSString *reason = [NSString stringWithFormat:@"Media download returned HTTP %ld", (long)status];
+                error = [NSError errorWithDomain:@"UYTDownload" code:status
+                                         userInfo:@{NSLocalizedDescriptionKey: reason}];
+            }
             if (error || status >= 400) {
-                UYTDebugErr(@"[UYTPipeline] task FAILED itag=%@ client=%@ status=%ld err=%ld %@ (got %lld/%lld)",
+                UYTDebugErr(@"[UYTPipeline] task FAILED itag=%@ client=%@ status=%ld error=%@ %ld %@ (got %lld/%lld)",
                             UYTURLItag(url), UYTPipelineClientNameForMediaURL(url) ?: @"?", (long)status,
-                            (long)(error ? error.code : 0),
+                            error.domain ?: @"-", (long)error.code,
                             error.localizedDescription ?: @"no NSError", got, expected);
                 if (status >= 400) UYTPipelineReportMediaStatus(url, status);
                 // #1024: a media-host 403/0-byte response invalidates the
                 // resolved URL. Drop it and re-resolve once per cooldown window
                 // instead of letting uYou report a false "Completed".
-                NSString *vid = UYTVideoIDForMediaURL(url);
+                NSString *vid = tracked ? nil : UYTVideoIDForMediaURL(url);
                 if (vid.length) {
                     static NSMutableDictionary<NSString *, NSDate *> *lastFailure;
                     static dispatch_once_t onceToken;
@@ -1461,7 +1535,7 @@ void UYTPipelineForceRemoteURL(id item, NSURL *url) {
     // would mark the item failed) and restart the item instead - the bytes
     // already fetched are replayed from UYTResumable's cache.
     if (UYTResumableHandleTaskCompletion(task, error)) return;
-    %orig;
+    %orig(session, task, error);
 }
 %end
 
@@ -1525,6 +1599,9 @@ void UYTPipelineForceRemoteURL(id item, NSURL *url) {
         // finalizes the leg (observed: both rename variants stall forever).
         // Keep uYou's names; AVFoundation is handled downstream by the
         // content-sniffed mp4→m4a copy in addMetadata/merge.
+        if (leg < 0 && [url isKindOfClass:[NSString class]]) {
+            audioLeg = audioLeg || UYTURLLooksAudio([NSURL URLWithString:url]);
+        }
         BOOL audioMP4 = UYTResolvedAudioIsMP4([videoID description]);
 
         objc_setAssociatedObject(self, UYTDownloadItemAudioLegKey, @(audioLeg),
@@ -1536,6 +1613,11 @@ void UYTPipelineForceRemoteURL(id item, NSURL *url) {
         UYTDebugInfo(@"[UYTPipeline] DownloadItem init vid=%@ (detail lookup failed: %@)", videoID, e.reason ?: e);
     }
 
+    if ((audioLeg || UYTIsAudioOnly([videoID description])) &&
+        (![url isKindOfClass:[NSString class]] || ![url length])) {
+        NSString *source = [url isKindOfClass:[NSURL class]] ? [url absoluteString] : nil;
+        url = source.length ? source : UYTResumableUnresolvedAudioURL().absoluteString;
+    }
     return %orig(videoID, uYouItem, downloadID, url, filePath, cachedPath, type);
 }
 
@@ -1548,10 +1630,9 @@ void UYTPipelineForceRemoteURL(id item, NSURL *url) {
 
     // The audio leg and audio-only requests take the audio stream; only the
     // video leg/muxed requests may take the muxed/video stream.
-    NSNumber *leg = objc_getAssociatedObject(self, UYTDownloadItemAudioLegKey);
-    BOOL isAudioLeg = [leg isKindOfClass:[NSNumber class]] && leg.boolValue;
+    BOOL isAudioLeg = UYTPipelineItemIsAudioLeg(self);
     BOOL audioOnly = UYTIsAudioOnly(vid);
-    if (url.absoluteString.length) UYTRegisterRemoteURLForVideoID(vid, url.absoluteString);
+    if (UYTResumableCanLoadURL(url)) UYTRegisterRemoteURLForVideoID(vid, url.absoluteString);
 
     // A source the healer verified (or the SABR capture file): use it as is.
     NSURL *forced = objc_getAssociatedObject(self, UYTForcedRemoteURLKey);
@@ -1571,8 +1652,9 @@ void UYTPipelineForceRemoteURL(id item, NSURL *url) {
     NSArray<UYTStreamFormat *> *stored = UYTStoredFormats(vid);
     if (stored.count) {
         NSInteger want = [UYTURLItag(url) integerValue];
-        UYTStreamFormat *pick = UYTCandidateFormats(stored, isAudioLeg || audioOnly, want,
-                                                    UYTPipelineExcludedSourcesForItem(self)).firstObject;
+        NSSet<NSString *> *excluded = nil;
+        @synchronized (self) { excluded = [UYTPipelineExcludedSourcesForItem(self) copy]; }
+        UYTStreamFormat *pick = UYTCandidateFormats(stored, isAudioLeg || audioOnly, want, excluded).firstObject;
         NSURL *pickURL = pick.url.length ? [NSURL URLWithString:pick.url] : nil;
         if (pickURL) {
             UYTRegisterRemoteURLForVideoID(vid, pick.url);
@@ -1587,7 +1669,7 @@ void UYTPipelineForceRemoteURL(id item, NSURL *url) {
     NSString *working = (isAudioLeg || audioOnly) ? UYTAudioOnlyURL(vid) : UYTGetResolvedURL(vid);
     if (working.length) {
         NSURL *fixed = [NSURL URLWithString:working];
-        if (fixed) {
+        if (UYTResumableCanLoadURL(fixed)) {
             UYTRegisterRemoteURLForVideoID(vid, working);
             if (isAudioLeg || audioOnly) {
                 UYTDebugInfo(@"[UYTPipeline] audio leg %@ -> audio stream itag=%@ host=%@",
@@ -1602,6 +1684,13 @@ void UYTPipelineForceRemoteURL(id item, NSURL *url) {
     }
 
     if (isAudioLeg || audioOnly) {
+        if (!UYTResumableCanLoadURL(url)) {
+            UYTDebugWarn(@"[UYTPipeline] %@ audio URL missing or unsupported (scheme=%@) - resolving a replacement",
+                         vid, url.scheme ?: @"none");
+            %orig(UYTResumableUnresolvedAudioURL());
+            return;
+        }
+
         // The innertube refresh is async and frequently loses the race with
         // uYou's own setRemoteURL:. uYou's URL is fine for this leg as long
         // as it really is an audio stream, so only refuse muxed/video URLs.
@@ -1627,8 +1716,14 @@ void UYTPipelineForceRemoteURL(id item, NSURL *url) {
 
 - (void)createDownloadTask {
     @try {
-        NSURL *remote = nil;
-        @try { remote = [self valueForKey:@"remoteURL"]; } @catch (NSException *e) {}
+        NSURL *remote = self.remoteURL;
+        if (self.videoID.length && !UYTResumableCanLoadURL(remote) &&
+            (UYTPipelineItemIsAudioLeg(self) || UYTIsAudioOnly(self.videoID))) {
+            // A restored item may still have an invalid URL, and a prefetch
+            // might have finished since the item was initialized.
+            self.remoteURL = remote;
+            remote = self.remoteURL;
+        }
         // Make the URL known to the resumable layer before the task exists.
         UYTResumableRegisterDownloadURL(self.videoID, [remote isKindOfClass:[NSURL class]] ? remote : nil);
         UYTDebugInfo(@"[UYTPipeline] createDownloadTask vid=%@ itag=%@ host=%@ file=%@ cached=%@",
