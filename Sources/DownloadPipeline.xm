@@ -1525,6 +1525,8 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
         NSError *failure = moveError ?: [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError
                                                         userInfo:@{NSLocalizedDescriptionKey: @"Could not save the downloaded media"}];
         objc_setAssociatedObject(task, UYTDownloadResultErrorKey, failure, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else {
+        UYTResumableMarkTaskValidated(task);
     }
     if (muxedAudio) [files removeItemAtURL:source error:nil];
 }
@@ -1799,6 +1801,9 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
 static void *UYTProgressLogKey = &UYTProgressLogKey;
 
 - (void)updateProgress {
+    // Bytes the resumable engine holds on disk, in any order, instead of the
+    // contiguous prefix uYou's own progress block sees.
+    if (!UYTResumableApplyProgress(self)) return;
     %orig;
     @try {
         id prog = [self valueForKey:@"progress"];

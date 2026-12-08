@@ -911,8 +911,8 @@ NSString *cacheDescription = [NSString stringWithFormat:@"%@", GetCacheSize()];
             for (NSUInteger i = 0; i < choices.count; i++) {
                 NSInteger value = choices[i].integerValue;
                 if ((NSUInteger)value == current) selected = i;
-                NSString *title = value == 1
-                    ? LOC_OR(@"DOWNLOAD_CONNECTIONS_DEFAULT", @"1 (default)")
+                NSString *title = (NSUInteger)value == UYTResumableDefaultConnectionCount()
+                    ? LOC_OR(@"DOWNLOAD_CONNECTIONS_DEFAULT", @"4 (default)")
                     : [NSString stringWithFormat:@"%ld", (long)value];
                 [rows addObject:[YTSettingsSectionItemClass checkmarkItemWithTitle:title titleDescription:nil
                     selectBlock:^BOOL (YTSettingsCell *rowCell, NSUInteger rowIndex) {
@@ -924,7 +924,7 @@ NSString *cacheDescription = [NSString stringWithFormat:@"%@", GetCacheSize()];
             YTSettingsPickerViewController *picker = [[%c(YTSettingsPickerViewController) alloc]
                 initWithNavTitle:LOC_OR(@"DOWNLOAD_CONNECTIONS", @"Connections per download")
                 pickerSectionTitle:LOC_OR(@"DOWNLOAD_CONNECTIONS_DESC",
-                    @"More connections download each video and audio stream in parallel pieces. Faster on good networks; YouTube may slow very high values. Applies to new and resumed downloads.")
+                    @"More connections download each video and audio stream in parallel pieces. All downloads together use at most 16. Faster on good networks; YouTube may slow very high values. Applies to new and resumed downloads.")
                 rows:rows selectedItemIndex:selected parentResponder:[self parentResponder]];
             [settingsViewController pushViewController:picker];
             return YES;
