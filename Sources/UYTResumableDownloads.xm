@@ -209,6 +209,8 @@ static NSString * const kUYTRDCreatingItem = @"UYTResumableCreatingItem";
 static void *kUYTRDNextRequestKey = &kUYTRDNextRequestKey;
 static void *kUYTRDLastFailureKey = &kUYTRDLastFailureKey;
 static void *kUYTRDWholeTaskKey = &kUYTRDWholeTaskKey;
+// @{task, pct}: progress of a running repair (SABR download) for that task.
+static void *kUYTRDHealProgressKey = &kUYTRDHealProgressKey;
 
 static NSString *UYTRDStagedDirectory(void) {
     NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
@@ -1657,6 +1659,17 @@ BOOL UYTResumableApplyProgress(id item) {
     @try {
         NSURLSessionTask *task = [item valueForKey:@"downloadTask"];
         if (![task isKindOfClass:[NSURLSessionTask class]]) return YES;
+        // While a repair downloads the SABR stream the failed task is still the
+        // item's task: show the repair's progress instead (never backwards).
+        NSDictionary *heal = objc_getAssociatedObject(item, kUYTRDHealProgressKey);
+        if (heal && heal[@"task"] == task) {
+            if (![NSThread isMainThread] || ![item respondsToSelector:@selector(setProgress:)]) return YES;
+            float shown = 0.0f;
+            @try { shown = [[item valueForKey:@"progress"] floatValue]; } @catch (NSException *e) {}
+            float pct = [heal[@"pct"] floatValue];
+            if (pct > shown) ((void (*)(id, SEL, float))objc_msgSend)(item, @selector(setProgress:), pct);
+            return YES;
+        }
         UYTRDTaskProgress *tp = UYTRDProgressForTask(task, NO);
         if (!tp || !tp.managed || !tp.total) return YES;
         if (![NSThread isMainThread]) {
@@ -1773,6 +1786,7 @@ void UYTResumableTrackTask(id item, NSURLSessionTask *task) {
     objc_setAssociatedObject(item, kUYTRDUserStoppedKey, nil, OBJC_ASSOCIATION_RETAIN);
     if (objc_getAssociatedObject(item, kUYTRDHealingTaskKey) != task) {
         objc_setAssociatedObject(item, kUYTRDHealingTaskKey, nil, OBJC_ASSOCIATION_RETAIN);
+        objc_setAssociatedObject(item, kUYTRDHealProgressKey, nil, OBJC_ASSOCIATION_RETAIN);
     }
 }
 
@@ -1918,9 +1932,26 @@ static BOOL UYTRDStartHeal(id item, NSURLSessionTask *failedTask, NSURL *failedU
                  vid, audio ? @"audio" : @"video", why, (unsigned long)(heals + 1), (unsigned long)kUYTRDMaxHeals);
     objc_setAssociatedObject(item, kUYTRDHealingTaskKey, failedTask, OBJC_ASSOCIATION_RETAIN);
     __weak id weakItem = item;
-    UYTPipelineFindWorkingURL(vid, audio, want, snapshot, ^(NSURL *url, NSString *how, BOOL whole) {
+    // SABR repairs download the whole stream before the leg restarts: keep the
+    // bar moving meanwhile (uYou's updateProgress only posts a redraw notice).
+    UYTHealProgress healProgress = ^(double fraction) {
+        UYTRDOnMain(^{
+            id it = weakItem;
+            if (!it || UYTRDItemStopped(it) || [it valueForKey:@"downloadTask"] != failedTask ||
+                objc_getAssociatedObject(it, kUYTRDHealingTaskKey) != failedTask) return;
+            float pct = (float)(MIN(MAX(fraction, 0.0), 1.0) * 99.0);
+            NSDictionary *prev = objc_getAssociatedObject(it, kUYTRDHealProgressKey);
+            if (prev[@"task"] == failedTask && pct < [prev[@"pct"] floatValue] + 1.0f) return;
+            objc_setAssociatedObject(it, kUYTRDHealProgressKey, @{@"task": failedTask, @"pct": @(pct)},
+                                     OBJC_ASSOCIATION_RETAIN);
+            if ([it respondsToSelector:@selector(updateProgress)])
+                ((void (*)(id, SEL))objc_msgSend)(it, @selector(updateProgress));
+        });
+    };
+    UYTPipelineFindWorkingURLWithProgress(vid, audio, want, snapshot, healProgress, ^(NSURL *url, NSString *how, BOOL whole) {
         id strongItem = weakItem;
         if (!strongItem) return;
+        objc_setAssociatedObject(strongItem, kUYTRDHealProgressKey, nil, OBJC_ASSOCIATION_RETAIN);
         if (objc_getAssociatedObject(strongItem, kUYTRDHealingTaskKey) == failedTask) {
             objc_setAssociatedObject(strongItem, kUYTRDHealingTaskKey, nil, OBJC_ASSOCIATION_RETAIN);
         }
@@ -2243,7 +2274,9 @@ static void (^UYTRDWrapProgress(void (^progress)(NSProgress *), UYTRDTaskBox *bo
 %end
 %hook DownloadItem
 - (void)resumeDownloadTask {
-    UYTRDOnMain(^{ [gUYTRDPendingItems removeObject:self]; });
+    // May run asynchronously: own the item (Logos' self is unretained).
+    __strong id keepItem = self;
+    UYTRDOnMain(^{ [gUYTRDPendingItems removeObject:keepItem]; });
     @try {
         NSURL *remote = [self valueForKey:@"remoteURL"];
         NSString *vid = [self valueForKey:@"videoID"];

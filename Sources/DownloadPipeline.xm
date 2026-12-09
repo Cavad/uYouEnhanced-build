@@ -6,6 +6,7 @@
 #import "UYTResumableDownloads.h"
 #import "UYTMediaKit.h"
 #import "UYTSABR.h"
+#import "UYTRDPlan.h"
 #import <objc/message.h>
 #import <UIKit/UIKit.h>
 #import <sys/utsname.h>
@@ -1325,43 +1326,188 @@ static void UYTProbeRange(NSURL *url, unsigned long long from, void (^done)(NSIn
 // playing), 3 = muxed progressive streams (itag 18: 360p with AAC audio,
 // still served completely), then give up.
 static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutableSet<NSString *> *excluded,
-                         NSUInteger phase, UYTWorkingSourceCompletion done);
+                         NSUInteger phase, UYTHealProgress progress, UYTWorkingSourceCompletion done);
+
+// Candidates are probed in parallel, but uytrd_probe_plan (UYTRDPlan.h, unit-
+// and fuzz-tested on the PC) decides from the answers exactly as the old
+// one-at-a-time search did: probing ahead only makes the answer arrive sooner.
+// A cut-off video used to cost one round trip per candidate here; now it costs
+// one for all of them.
+static const size_t kUYTProbeBatch = 4;        // probes in flight per search
+static const size_t kUYTProbeBudget = 8;       // probes per phase
+static const double kUYTProbePatience = 1.5;   // s a slower better link may hold up a working one
+static const long kUYTProbeNotAsked = -3;      // budget spent: counts as unusable, excludes nothing
+
+// One search. In-flight probes keep it alive until they answer; it holds no
+// block that points back at it, so there is no cycle to break.
+@interface UYTProbeSearch : NSObject
+@end
+@implementation UYTProbeSearch {
+@public
+    NSString *_vid;
+    BOOL _audio;
+    NSMutableSet<NSString *> *_excluded;
+    NSArray<UYTStreamFormat *> *_cands;
+    UYTWorkingSourceCompletion _done;
+    dispatch_block_t _exhausted;
+    size_t _n;
+    NSMutableData *_st;              // long[n]  probe state, rank order
+    NSMutableData *_group;           // int[n]   client group of adaptive links, else -1
+    NSMutableData *_skip;            // uchar[n] excluded before the search
+    NSArray *_urls;                  // NSURL or NSNull
+    NSArray<NSString *> *_sources;
+    NSArray<NSString *> *_clientKeys;
+    dispatch_queue_t _q;
+    BOOL _finished, _impatient, _patienceArmed;
+    size_t _launched;
+}
+
+- (void)launchProbe:(size_t)j {
+    ((long *)_st.mutableBytes)[j] = UYTRD_PROBE_PENDING;
+    _launched++;
+    NSURL *u = _urls[j];
+    UYTStreamFormat *f = _cands[j];
+    NSString *vid = _vid;
+    BOOL audio = _audio;
+    dispatch_queue_t q = _q;
+    UYTProbeMediaURL(u, ^(NSInteger status) {
+        dispatch_async(q, ^{
+            long s = status == 0 ? -1 : (long)status;   // 0 means "in flight" to the planner
+            ((long *)self->_st.mutableBytes)[j] = s;
+            UYTDebugInfo(@"[UYTHeal] %@ %@ probe %@ via %@ -> %ld", vid, audio ? @"audio" : @"video",
+                         UYTFormatDesc(f), UYTPipelineClientNameForMediaURL(u) ?: @"?", s);
+            [self step];
+        });
+    });
+}
+
+// Runs on _q only.
+- (void)step {
+    if (_finished) return;
+    long *st = (long *)_st.mutableBytes;
+    const int *group = (const int *)_group.bytes;
+    const unsigned char *skip = (const unsigned char *)_skip.bytes;
+    size_t n = _n, idx = 0;
+    int plan;
+    for (;;) {
+        plan = uytrd_probe_plan(st, group, skip, n, _impatient, &idx);
+        if (plan != UYTRD_PLAN_PROBE) break;
+        if (_launched >= kUYTProbeBudget) { st[idx] = kUYTProbeNotAsked; continue; }
+        size_t out[kUYTProbeBatch];
+        size_t c = uytrd_probe_batch(st, group, skip, n, idx, MIN(kUYTProbeBatch, kUYTProbeBudget - _launched), out);
+        for (size_t k = 0; k < c; k++) [self launchProbe:out[k]];
+    }
+    if (plan == UYTRD_PLAN_WAIT) {
+        if (!_impatient && !_patienceArmed && uytrd_probe_should_wait_impatiently(st, n)) {
+            _patienceArmed = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kUYTProbePatience * NSEC_PER_SEC)), _q, ^{
+                self->_impatient = YES;
+                [self step];
+            });
+        }
+        return;
+    }
+    _finished = YES;
+    // The same bookkeeping the one-at-a-time search did for each answer.
+    for (size_t i = 0; i < n; i++) {
+        long s = st[i];
+        if (s == UYTRD_PROBE_UNPROBED || s == UYTRD_PROBE_PENDING || s == kUYTProbeNotAsked || uytrd_probe_ok(s)) continue;
+        if (s == 401 || s == 403 || s == 410) UYTPipelineReportMediaStatus(_urls[i], s);
+        if (s > 0 && _sources[i].length) [_excluded addObject:_sources[i]];
+        if (group[i] >= 0 && (s == 401 || s == 403)) [_excluded addObject:_clientKeys[i]];
+    }
+    if (plan == UYTRD_PLAN_PICK) {
+        NSURL *u = _urls[idx];
+        UYTStreamFormat *f = _cands[idx];
+        UYTPipelineReportMediaStatus(u, st[idx]);
+        _done(u, [NSString stringWithFormat:@"%@ via %@%@", UYTFormatDesc(f), UYTPipelineClientNameForMediaURL(u) ?: @"?",
+                  (f.hasAudio && f.hasVideo) ? @" (muxed fallback)" : @""], st[idx] == 200);
+    } else if (plan == UYTRD_PLAN_OFFLINE) {
+        _done(nil, @"network", NO);   // device is offline; keep the retry budget
+    } else {
+        _exhausted();
+    }
+}
+@end
 
 static void UYTProbeCandidates(NSString *vid, BOOL audio, NSMutableSet<NSString *> *excluded,
-                               NSArray<UYTStreamFormat *> *cands, NSUInteger i,
+                               NSArray<UYTStreamFormat *> *cands,
                                UYTWorkingSourceCompletion done, dispatch_block_t exhausted) {
-    if (i >= cands.count || i >= 4) {
-        exhausted();
-        return;
-    }
-    UYTStreamFormat *f = cands[i];
-    NSURL *u = [NSURL URLWithString:f.url];
-    NSString *source = UYTPipelineSourceKeyForURL(u);
-    BOOL isAdaptive = !(f.hasAudio && f.hasVideo);
-    NSString *clientKey = [NSString stringWithFormat:@"client:%@:%@",
-                           UYTPipelineClientNameForMediaURL(u) ?: @"?", UYTURLParam(u, @"cver") ?: @""];
-    if ([excluded containsObject:source] || (isAdaptive && [excluded containsObject:clientKey])) {
-        UYTProbeCandidates(vid, audio, excluded, cands, i + 1, done, exhausted);
-        return;
-    }
-    UYTProbeMediaURL(u, ^(NSInteger st) {
-        UYTDebugInfo(@"[UYTHeal] %@ %@ probe %@ via %@ -> %ld", vid, audio ? @"audio" : @"video", UYTFormatDesc(f),
-                     UYTPipelineClientNameForMediaURL(u) ?: @"?", (long)st);
-        if (st == 200 || st == 206) {
-            UYTPipelineReportMediaStatus(u, st);
-            done(u, [NSString stringWithFormat:@"%@ via %@%@", UYTFormatDesc(f), UYTPipelineClientNameForMediaURL(u) ?: @"?",
-                     (f.hasAudio && f.hasVideo) ? @" (muxed fallback)" : @""], st == 200);
-            return;
+    size_t n = MIN(cands.count, (NSUInteger)64);
+    if (!n) { exhausted(); return; }
+    UYTProbeSearch *s = [UYTProbeSearch new];
+    s->_vid = vid;
+    s->_audio = audio;
+    s->_excluded = excluded;
+    s->_cands = cands;
+    s->_done = [done copy];
+    s->_exhausted = [exhausted copy];
+    s->_n = n;
+    s->_st = [NSMutableData dataWithLength:n * sizeof(long)];
+    s->_group = [NSMutableData dataWithLength:n * sizeof(int)];
+    s->_skip = [NSMutableData dataWithLength:n];
+    long *st = (long *)s->_st.mutableBytes;
+    int *group = (int *)s->_group.mutableBytes;
+    unsigned char *skip = (unsigned char *)s->_skip.mutableBytes;
+    NSMutableArray *urls = [NSMutableArray arrayWithCapacity:n];
+    NSMutableArray<NSString *> *sources = [NSMutableArray arrayWithCapacity:n];
+    NSMutableArray<NSString *> *clientKeys = [NSMutableArray arrayWithCapacity:n];
+    NSMutableDictionary<NSString *, NSNumber *> *groupIDs = [NSMutableDictionary dictionary];
+    for (size_t i = 0; i < n; i++) {
+        UYTStreamFormat *f = cands[i];
+        NSURL *u = f.url.length ? [NSURL URLWithString:f.url] : nil;
+        BOOL adaptive = !(f.hasAudio && f.hasVideo);
+        NSString *source = u ? (UYTPipelineSourceKeyForURL(u) ?: @"") : @"";
+        NSString *clientKey = [NSString stringWithFormat:@"client:%@:%@",
+                               (u ? UYTPipelineClientNameForMediaURL(u) : nil) ?: @"?", (u ? UYTURLParam(u, @"cver") : nil) ?: @""];
+        [urls addObject:u ?: (id)NSNull.null];
+        [sources addObject:source];
+        [clientKeys addObject:clientKey];
+        st[i] = UYTRD_PROBE_UNPROBED;
+        skip[i] = !u || (source.length && [excluded containsObject:source]) ||
+                  (adaptive && [excluded containsObject:clientKey]);
+        group[i] = -1;
+        if (adaptive) {
+            NSNumber *g = groupIDs[clientKey];
+            if (!g) { g = @((int)groupIDs.count); groupIDs[clientKey] = g; }
+            group[i] = g.intValue;
         }
-        if (st == -2) {  // device is offline; keep the retry budget
-            done(nil, @"network", NO);
-            return;
-        }
-        if (st == 401 || st == 403 || st == 410) UYTPipelineReportMediaStatus(u, st);
-        if (st > 0) [excluded addObject:source];
-        if (isAdaptive && (st == 401 || st == 403)) [excluded addObject:clientKey];
-        UYTProbeCandidates(vid, audio, excluded, cands, i + 1, done, exhausted);
-    });
+    }
+    s->_urls = urls;
+    s->_sources = sources;
+    s->_clientKeys = clientKeys;
+    s->_q = dispatch_queue_create("uyt.heal.probe", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(s->_q, ^{ [s step]; });
+}
+
+// Videos whose adaptive links YouTube cuts off (no PO token): remembered for a
+// while so the other leg and later repairs go straight to the SABR stream.
+static NSMutableDictionary<NSString *, NSDate *> *UYTCutOffVideos;
+static const NSTimeInterval kUYTCutOffMemory = 30 * 60;
+
+static BOOL UYTVideoAdaptiveCutOff(NSString *vid) {
+    if (!vid.length) return NO;
+    @synchronized ([UYTStreamFormat class]) {
+        NSDate *at = UYTCutOffVideos[vid];
+        if (at && -at.timeIntervalSinceNow < kUYTCutOffMemory) return YES;
+        if (at) [UYTCutOffVideos removeObjectForKey:vid];
+        return NO;
+    }
+}
+
+static void UYTNoteAdaptiveRefusals(NSString *vid, NSSet<NSString *> *excluded) {
+    unsigned refused = 0;
+    for (NSString *key in excluded) if ([key hasPrefix:@"client:"]) refused++;
+    if (!vid.length || !uytrd_adaptive_cut_off(refused)) return;
+    @synchronized ([UYTStreamFormat class]) {
+        if (!UYTCutOffVideos) UYTCutOffVideos = [NSMutableDictionary dictionary];
+        if (!UYTCutOffVideos[vid]) UYTDebugInfo(@"[UYTHeal] %@: %u clients' adaptive links are cut off - SABR first from now on", vid, refused);
+        UYTCutOffVideos[vid] = [NSDate date];
+    }
+}
+
+static BOOL UYTHealSABRUsable(NSString *vid, NSSet<NSString *> *excluded) {
+    return ![excluded containsObject:@"sabr"] && UYTSABRHasValidCaptureForVideoID(vid);
 }
 
 static void UYTHealWithMuxed(NSString *vid, BOOL audio, NSMutableSet<NSString *> *excluded,
@@ -1378,22 +1524,24 @@ static void UYTHealWithMuxed(NSString *vid, BOOL audio, NSMutableSet<NSString *>
             return;
         }
         NSArray<UYTStreamFormat *> *cands = UYTCandidateFormatsEx(formats ?: @[], audio, 0, excluded, NO, YES);
-        UYTProbeCandidates(vid, audio, excluded, cands, 0, done, ^{
+        UYTProbeCandidates(vid, audio, excluded, cands, done, ^{
             UYTHealWithMuxed(vid, audio, excluded, order, attempt + 1, done);
         });
     }];
 }
 
 static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutableSet<NSString *> *excluded,
-                         NSUInteger phase, UYTWorkingSourceCompletion done) {
+                         NSUInteger phase, UYTHealProgress progress, UYTWorkingSourceCompletion done) {
     if (phase == 2) {
         if ([excluded containsObject:@"sabr"] || !UYTSABRHasValidCaptureForVideoID(vid)) {
             UYTDebugInfo(@"[UYTHeal] %@: no usable SABR capture - trying muxed streams", vid);
-            UYTHealPhase(vid, audio, wantItag, excluded, 3, done);
+            UYTHealPhase(vid, audio, wantItag, excluded, 3, progress, done);
             return;
         }
         UYTDebugInfo(@"[UYTHeal] %@: direct links are cut off - using the player's SABR stream", vid);
-        UYTSABRFallbackDownloadForVideoID(vid, nil, audio, nil, ^(BOOL success, NSString *error) {
+        void (^sabrProgress)(double, unsigned long long) = nil;
+        if (progress) sabrProgress = ^(double f, unsigned long long bytes) { (void)bytes; progress(f); };
+        UYTSABRFallbackDownloadForVideoID(vid, nil, audio, sabrProgress, ^(BOOL success, NSString *error) {
             NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
             NSString *staged = [docs stringByAppendingPathComponent:
                                 [NSString stringWithFormat:@"Downloaded/%@.%@", vid, audio ? @"m4a" : @"mp4"]];
@@ -1401,7 +1549,7 @@ static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutabl
                 done([NSURL fileURLWithPath:staged], @"the player's SABR stream", NO);
             } else {
                 UYTDebugWarn(@"[UYTHeal] %@: SABR fallback failed (%@) - trying muxed", vid, error ?: @"?");
-                UYTHealPhase(vid, audio, wantItag, excluded, 3, done);
+                UYTHealPhase(vid, audio, wantItag, excluded, 3, progress, done);
             }
         });
         return;
@@ -1431,20 +1579,33 @@ static void UYTHealPhase(NSString *vid, BOOL audio, NSInteger wantItag, NSMutabl
         NSArray<UYTStreamFormat *> *cands = UYTCandidateFormatsEx(merged, audio, wantItag, excluded, YES, NO);
         UYTDebugInfo(@"[UYTHeal] %@ phase %lu: %lu adaptive %@ candidates", vid, (unsigned long)phase,
                      (unsigned long)cands.count, audio ? @"audio" : @"video");
-        UYTProbeCandidates(vid, audio, excluded, cands, 0, done, ^{
-            UYTHealPhase(vid, audio, wantItag, excluded, phase + 1, done);
+        UYTProbeCandidates(vid, audio, excluded, cands, done, ^{
+            UYTNoteAdaptiveRefusals(vid, excluded);
+            unsigned next = uytrd_heal_next_phase((unsigned)phase, UYTVideoAdaptiveCutOff(vid),
+                                                  UYTHealSABRUsable(vid, excluded));
+            UYTHealPhase(vid, audio, wantItag, excluded, next, progress, done);
         });
     }];
 }
 
 void UYTPipelineFindWorkingURL(NSString *vid, BOOL audio, NSInteger wantItag, NSSet<NSString *> *excluded,
                                UYTWorkingSourceCompletion done) {
+    UYTPipelineFindWorkingURLWithProgress(vid, audio, wantItag, excluded, nil, done);
+}
+
+void UYTPipelineFindWorkingURLWithProgress(NSString *vid, BOOL audio, NSInteger wantItag, NSSet<NSString *> *excluded,
+                                           UYTHealProgress progress, UYTWorkingSourceCompletion done) {
     if (!vid.length || !done) return;
     NSMutableSet<NSString *> *ex = [excluded mutableCopy] ?: [NSMutableSet set];
     UYTWorkingSourceCompletion finish = ^(NSURL *u, NSString *how, BOOL wholeFile) {
         dispatch_async(dispatch_get_main_queue(), ^{ done(u, how ?: @"", wholeFile); });
     };
-    UYTHealPhase(vid, audio, wantItag, ex, 0, finish);
+    // Off the caller's thread: the SABR check below waits on the SABR queue.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        unsigned first = uytrd_heal_first_phase(UYTVideoAdaptiveCutOff(vid), UYTHealSABRUsable(vid, ex));
+        if (first) UYTDebugInfo(@"[UYTHeal] %@: adaptive links known to be cut off - going straight to SABR", vid);
+        UYTHealPhase(vid, audio, wantItag, ex, first, progress, finish);
+    });
 }
 
 void UYTPipelineForceRemoteURL(id item, NSURL *url) {
@@ -1594,8 +1755,17 @@ static BOOL UYTIsGoogleVideoDownload(NSURL *url) {
     // Network drop / timeout on a download: keep it away from uYou (which
     // would mark the item failed) and restart the item instead - the bytes
     // already fetched are replayed from UYTResumable's cache.
+    //
+    // The failure may be reported much later (after a source search). By then
+    // AFURLSessionManager has dropped this task delegate, and Logos' `self` is
+    // __unsafe_unretained: the block must own the delegate, or %orig runs on
+    // freed memory (seen on device as -[OS_xpc_dictionary manager]).
+    __strong id keepDelegate = self;
+    __block BOOL reported = NO;
     if (UYTResumableHandleTaskCompletion(task, error, ^(NSError *failure) {
         [session.delegateQueue addOperationWithBlock:^{
+            if (reported || !keepDelegate) return;
+            reported = YES;
             id item = UYTResumableTrackedItem(task);
             if (item && [item valueForKey:@"downloadTask"] == task) %orig(session, task, failure);
         }];

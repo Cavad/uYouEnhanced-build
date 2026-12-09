@@ -734,6 +734,27 @@ static dispatch_queue_t SABRPostProcessQueue(void) {
     return q;
 }
 
+// Puts `src` at `dst` in one step. Staged files are streamed straight into
+// uYou's download (uyt-staged.invalid), so a reader must only ever see the old
+// complete file or the new complete one - never a half-copied or missing one.
+// The temporary lives in tmp/, which is on the same volume as Documents, so
+// rename(2) replaces `dst` atomically.
+static BOOL SABRStageFile(NSString *src, NSString *dst, BOOL move) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!src.length || !dst.length || ![fm fileExistsAtPath:src]) return NO;
+    if ([src isEqualToString:dst]) return YES;
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                     [NSString stringWithFormat:@"uyt-stage-%@.%@", NSUUID.UUID.UUIDString, dst.pathExtension]];
+    BOOL ok = move ? [fm moveItemAtPath:src toPath:tmp error:nil] : [fm copyItemAtPath:src toPath:tmp error:nil];
+    if (ok && rename(tmp.fileSystemRepresentation, dst.fileSystemRepresentation) == 0) return YES;
+    [fm removeItemAtPath:tmp error:nil];
+    return NO;
+}
+
+static unsigned long long SABRFileSize(NSString *path) {
+    return path.length ? [[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil] fileSize] : 0;
+}
+
 static NSString *SABRStagedFilePath(NSString *videoID, BOOL audioOnly) {
     NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
     NSString *outDir = [docs stringByAppendingPathComponent:@"Downloaded"];
@@ -847,48 +868,32 @@ void UYTSABRFallbackDownloadForVideoID(NSString *videoID,
                 // Run FFmpeg remux and file staging off the main thread so the UI
                 // and concurrent downloads never freeze or hit the iOS watchdog.
                 dispatch_async(SABRPostProcessQueue(), ^{
-                    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
-                    NSString *outDir = [docs stringByAppendingPathComponent:@"Downloaded"];
-                    [[NSFileManager defaultManager] createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:nil];
-                    NSString *safeTitle = title.length ? title : videoID;
-                    NSCharacterSet *invalid = [NSCharacterSet characterSetWithCharactersInString:@"/\\?%*|\"<>:"];
-                    safeTitle = [[safeTitle componentsSeparatedByCharactersInSet:invalid] componentsJoinedByString:@" "];
-                    safeTitle = [safeTitle stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                    if (safeTitle.length > 120) safeTitle = [safeTitle substringToIndex:120];
-                    if (!safeTitle.length) safeTitle = videoID;
-                    NSString *outPath = [outDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.mp4", safeTitle]];
-                    NSUInteger idx = 2;
-                    while ([[NSFileManager defaultManager] fileExistsAtPath:outPath]) {
-                        outPath = [outDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ %lu.mp4", safeTitle, (unsigned long)idx++]];
-                    }
-                    NSString *canonAudio = SABRStagedFilePath(videoID, YES);
-                    if ([[NSFileManager defaultManager] fileExistsAtPath:audioURL.path]) {
-                        [[NSFileManager defaultManager] removeItemAtPath:canonAudio error:nil];
-                        [[NSFileManager defaultManager] copyItemAtPath:audioURL.path toPath:canonAudio error:nil];
-                    }
+                    NSFileManager *fm = NSFileManager.defaultManager;
+                    [fm createDirectoryAtPath:SABRStagedFilePath(videoID, NO).stringByDeletingLastPathComponent
+                  withIntermediateDirectories:YES attributes:nil error:nil];
+                    // Audio leg: its own staged copy (the remux below still needs the original).
+                    SABRStageFile(audioURL.path, SABRStagedFilePath(videoID, YES), NO);
+                    // Video leg: remux into tmp/ first, then rename into place.
+                    // (The old code built "<title>.mp4" in Downloaded/; with no
+                    // title that WAS the staged path and got deleted by its own
+                    // "replace" step - the leg then failed with nothing to fall back on.)
+                    NSString *tmpOut = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                        [NSString stringWithFormat:@"uyt-sabr-%@.mp4", NSUUID.UUID.UUIDString]];
                     BOOL muxed = NO;
                     @try {
                         if (UYTFFActiveBackend() != UYTFFBackendNone) {
-                            muxed = UYTFFSmartRemuxToMP4(videoURL.path, audioURL.path, outPath);
+                            muxed = UYTFFSmartRemuxToMP4(videoURL.path, audioURL.path, tmpOut) && SABRFileSize(tmpOut) > 0;
                         }
-                    } @catch (NSException *e) {}
-                    if (!muxed) {
-                        [[NSUserDefaults standardUserDefaults] setObject:videoURL.path forKey:@"UYTSABRVideoPath"];
-                        [[NSUserDefaults standardUserDefaults] setObject:audioURL.path forKey:@"UYTSABRAudioPath"];
-                    } else {
-                        [[NSUserDefaults standardUserDefaults] setObject:outPath forKey:@"UYTSABRVideoPath"];
-                        [[NSUserDefaults standardUserDefaults] setObject:outPath forKey:@"UYTSABRAudioPath"];
-                        [[NSFileManager defaultManager] removeItemAtPath:videoURL.path error:nil];
-                        [[NSFileManager defaultManager] removeItemAtPath:audioURL.path error:nil];
-                    }
+                    } @catch (NSException *e) { muxed = NO; }
                     NSString *canonPath = SABRStagedFilePath(videoID, NO);
-                    NSString *produced = muxed ? outPath : videoURL.path;
-                    if (produced.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:produced]) {
-                        [[NSFileManager defaultManager] removeItemAtPath:canonPath error:nil];
-                        [[NSFileManager defaultManager] copyItemAtPath:produced toPath:canonPath error:nil];
-                    }
-                    [[NSUserDefaults standardUserDefaults] setObject:videoID forKey:@"UYTSABRVideoID"];
-                    completion(YES, nil);
+                    BOOL staged = muxed ? SABRStageFile(tmpOut, canonPath, YES)
+                                        : SABRStageFile(videoURL.path, canonPath, YES);
+                    [fm removeItemAtPath:tmpOut error:nil];
+                    [fm removeItemAtPath:videoURL.path error:nil];
+                    [fm removeItemAtPath:audioURL.path error:nil];
+                    (void)title;
+                    if (staged && SABRFileSize(canonPath) > 0) completion(YES, nil);
+                    else completion(NO, @"SABR stream downloaded but could not be staged");
                 });
             }];
         } else if (audioItag != 0) {
@@ -900,17 +905,12 @@ void UYTSABRFallbackDownloadForVideoID(NSString *videoID,
                     return;
                 }
                 dispatch_async(SABRPostProcessQueue(), ^{
-                    [[NSUserDefaults standardUserDefaults] setObject:audioURL.path forKey:@"UYTSABRAudioPath"];
-                    NSString *docs2 = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
-                    NSString *outDir2 = [docs2 stringByAppendingPathComponent:@"Downloaded"];
-                    [[NSFileManager defaultManager] createDirectoryAtPath:outDir2 withIntermediateDirectories:YES attributes:nil error:nil];
                     NSString *canonAudio = SABRStagedFilePath(videoID, YES);
-                    if ([[NSFileManager defaultManager] fileExistsAtPath:audioURL.path]) {
-                        [[NSFileManager defaultManager] removeItemAtPath:canonAudio error:nil];
-                        [[NSFileManager defaultManager] copyItemAtPath:audioURL.path toPath:canonAudio error:nil];
-                    }
-                    [[NSUserDefaults standardUserDefaults] setObject:videoID forKey:@"UYTSABRVideoID"];
-                    completion(YES, nil);
+                    [NSFileManager.defaultManager createDirectoryAtPath:canonAudio.stringByDeletingLastPathComponent
+                                            withIntermediateDirectories:YES attributes:nil error:nil];
+                    BOOL staged = SABRStageFile(audioURL.path, canonAudio, YES);
+                    if (staged && SABRFileSize(canonAudio) > 0) completion(YES, nil);
+                    else completion(NO, @"SABR audio downloaded but could not be staged");
                 });
             }];
         } else {

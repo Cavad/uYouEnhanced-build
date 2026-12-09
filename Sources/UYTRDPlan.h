@@ -465,6 +465,117 @@ static inline float uytrd_progress_percent(uint64_t have, uint64_t total, float 
     return pct;
 }
 
+// ---------------------------------------------------------------------------
+// Source healing: ranked candidates probed in parallel
+// ---------------------------------------------------------------------------
+
+// Per-candidate probe state, candidates in rank order (best first):
+// UNPROBED = not asked yet, PENDING = in flight, 200/206 = usable,
+// OFFLINE = device offline, anything else = unusable. Adaptive links carry
+// their client as `group` (>= 0); a 401/403 on one of them means that client
+// is cut off for this video, so its other adaptive links are not tried.
+#define UYTRD_PROBE_UNPROBED (-100L)
+#define UYTRD_PROBE_PENDING 0L
+#define UYTRD_PROBE_OFFLINE (-2L)
+enum { UYTRD_PLAN_PICK, UYTRD_PLAN_PROBE, UYTRD_PLAN_WAIT, UYTRD_PLAN_EXHAUSTED, UYTRD_PLAN_OFFLINE };
+
+static inline int uytrd_probe_ok(long st) { return st == 200 || st == 206; }
+static inline int uytrd_probe_refuses_group(long st) { return st == 401 || st == 403; }
+
+static inline int uytrd_group_refused_before(const long *st, const int *group, size_t upto, int g) {
+    if (g < 0) return 0;
+    for (size_t k = 0; k < upto; k++) {
+        if (group[k] == g && uytrd_probe_refuses_group(st[k])) return 1;
+    }
+    return 0;
+}
+
+// Replays the one-at-a-time search over the results known so far and says
+// what it would do next: PICK *index, PROBE *index (it needs that answer),
+// WAIT (the next answer it needs is in flight), EXHAUSTED or OFFLINE. Probes
+// launched ahead of time therefore never change WHICH source wins - only how
+// soon it is known. `impatient` passes over probes still in flight (they are
+// timing out), so a working lower-ranked link is not held up by them.
+static inline int uytrd_probe_plan(const long *st, const int *group, const unsigned char *excluded, size_t n,
+                                   int impatient, size_t *index) {
+    int pending = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (excluded[i] || uytrd_group_refused_before(st, group, i, group[i])) continue;
+        long s = st[i];
+        if (s == UYTRD_PROBE_UNPROBED) {
+            if (index) *index = i;
+            return UYTRD_PLAN_PROBE;
+        }
+        if (s == UYTRD_PROBE_PENDING) {
+            if (!impatient) return UYTRD_PLAN_WAIT;
+            pending = 1;
+            continue;
+        }
+        if (uytrd_probe_ok(s)) {
+            if (index) *index = i;
+            return UYTRD_PLAN_PICK;
+        }
+        if (s == UYTRD_PROBE_OFFLINE) return pending ? UYTRD_PLAN_WAIT : UYTRD_PLAN_OFFLINE;
+    }
+    return pending ? UYTRD_PLAN_WAIT : UYTRD_PLAN_EXHAUSTED;
+}
+
+// Probes to launch together once the plan needs candidate `first`: `first`
+// itself, then the next unprobed candidates the search may need after it, at
+// most one per client group that has nothing in flight and no refusal yet
+// (a second link of a cut-off client would only waste a request). Writes up
+// to `max` indices to `out` in rank order; returns how many.
+static inline size_t uytrd_probe_batch(const long *st, const int *group, const unsigned char *excluded, size_t n,
+                                       size_t first, size_t max, size_t *out) {
+    size_t count = 0;
+    if (!max || first >= n) return 0;
+    out[count++] = first;
+    for (size_t i = first + 1; i < n && count < max; i++) {
+        if (excluded[i] || st[i] != UYTRD_PROBE_UNPROBED) continue;
+        int g = group[i];
+        if (g >= 0) {
+            int busy = 0;
+            for (size_t k = 0; k < n && !busy; k++) {
+                if (group[k] != g || k == i) continue;
+                if (st[k] == UYTRD_PROBE_PENDING || uytrd_probe_refuses_group(st[k])) busy = 1;
+            }
+            for (size_t k = 0; k < count && !busy; k++) {
+                if (group[out[k]] == g) busy = 1;
+            }
+            if (busy) continue;
+        }
+        out[count++] = i;
+    }
+    return count;
+}
+
+// 1 when a lower-ranked candidate already works while a better one is still
+// in flight: the caller then arms the patience timer.
+static inline int uytrd_probe_should_wait_impatiently(const long *st, size_t n) {
+    int pending = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (st[i] == UYTRD_PROBE_PENDING) pending = 1;
+        else if (pending && uytrd_probe_ok(st[i])) return 1;
+    }
+    return 0;
+}
+
+// Healing phases: 0-1 adaptive (two innertube rounds), 2 the player's SABR
+// stream, 3 muxed progressive, 4 give up. Once adaptive links of two or more
+// clients were refused for a video, YouTube is cutting it off for want of a
+// PO token: another innertube round only hands out more cut-off links, so go
+// straight to SABR when it is available.
+static inline int uytrd_adaptive_cut_off(unsigned refusedClients) { return refusedClients >= 2; }
+
+static inline unsigned uytrd_heal_first_phase(int cutOff, int sabrUsable) {
+    return (cutOff && sabrUsable) ? 2u : 0u;
+}
+
+static inline unsigned uytrd_heal_next_phase(unsigned phase, int cutOff, int sabrUsable) {
+    if (phase == 0) return (cutOff && sabrUsable) ? 2u : 1u;
+    return phase + 1;
+}
+
 #ifdef __cplusplus
 }
 #endif

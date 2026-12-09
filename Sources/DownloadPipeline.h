@@ -76,6 +76,12 @@ BOOL UYTPipelineItemIsAudioLeg(id _Nullable item);
 typedef void (^UYTWorkingSourceCompletion)(NSURL * _Nullable url, NSString *how, BOOL wholeFile);
 void UYTPipelineFindWorkingURL(NSString *vid, BOOL audio, NSInteger wantItag, NSSet<NSString *> * _Nullable excluded,
                                UYTWorkingSourceCompletion done);
+/// Same, reporting the fraction (0-1) of a SABR download while one runs
+/// (main queue), so the leg's bar keeps moving during the repair.
+typedef void (^UYTHealProgress)(double fraction);
+void UYTPipelineFindWorkingURLWithProgress(NSString *vid, BOOL audio, NSInteger wantItag,
+                                           NSSet<NSString *> * _Nullable excluded,
+                                           UYTHealProgress _Nullable progress, UYTWorkingSourceCompletion done);
 
 /// Point a DownloadItem at a verified source (bypasses re-selection once).
 void UYTPipelineForceRemoteURL(id _Nullable item, NSURL * _Nullable url);

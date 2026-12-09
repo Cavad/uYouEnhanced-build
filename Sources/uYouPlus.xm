@@ -2143,8 +2143,10 @@ static NSMutableArray <YTIItemSectionRenderer *> *filteredUpcomingStreamArray(NS
 
 // Red Subscribe Button - v20.02.3+ (still valid on current 21.x builds) - @arichornlover
     if ([desc containsString:@"eml.compact_subscribe_button"] && IS_ENABLED(kRedSubscribeButton)) {
+        __weak __typeof(self) weakSelf = self;   // nodes die fast while scrolling
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self applyRedColorToSubscribeButton:self];
+            __typeof(self) node = weakSelf;
+            if (node) [node applyRedColorToSubscribeButton:node];
         });
     }
 // Hide the Button Containers under the Video Player - v20.02.3+ (still valid on current 21.x builds) - @arichornlover
@@ -2154,8 +2156,10 @@ static NSMutableArray <YTIItemSectionRenderer *> *filteredUpcomingStreamArray(NS
             [desc containsString:@"id.video.share.button"] ||
             [desc containsString:@"id.video.remix.button"] ||
             [desc containsString:@"id.ui.add_to.offline.button"]) {
+            __weak __typeof(self) weakSelf = self;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self hideMatchingSubviews:self];
+                __typeof(self) node = weakSelf;
+                if (node) [node hideMatchingSubviews:node];
             });
         }
     }

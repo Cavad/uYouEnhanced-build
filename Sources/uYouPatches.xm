@@ -535,16 +535,21 @@ static dispatch_queue_t UYTMobileFFmpegQueue(void) {
 
 %hook DownloadsManager
 
+// The hand-off may run %orig later; Logos' self is unretained, so each block
+// owns the manager.
 - (void)addMetadataToAudioForDownloadItem:(DownloadItem *)item {
-    UYTHandOffDownload(item, UYTFinalizeAudio, ^{ %orig; });
+    __strong id keepManager = self;
+    UYTHandOffDownload(item, UYTFinalizeAudio, ^{ if (keepManager) %orig; });
 }
 
 - (void)mergeAudioWithVideoForDownloadItem:(DownloadItem *)item {
-    UYTHandOffDownload(item, UYTFinalizeVideo, ^{ %orig; });
+    __strong id keepManager = self;
+    UYTHandOffDownload(item, UYTFinalizeVideo, ^{ if (keepManager) %orig; });
 }
 
 - (void)mergeAudioWithMP4VideoForDownloadItem:(DownloadItem *)item {
-    UYTHandOffDownload(item, UYTFinalizeMP4, ^{ %orig; });
+    __strong id keepManager = self;
+    UYTHandOffDownload(item, UYTFinalizeMP4, ^{ if (keepManager) %orig; });
 }
 
 - (void)resumeDownloadWithDownloadIdentifier:(id)identifier {
@@ -626,9 +631,10 @@ static void UYTSavePlaybackRate(float rate) {
     // Rate 1.0 with a saved non-1.0 rate right after a video switch means the
     // system reset it; re-apply.
     if (rate == 1.0f && uYouSavedPlaybackRate > 0.0f && uYouSavedPlaybackRate != 1.0f) {
+        __weak __typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             @try {
-                [self setPlaybackRate:uYouSavedPlaybackRate];
+                [weakSelf setPlaybackRate:uYouSavedPlaybackRate];
             } @catch (NSException *e) {
                 UYTPatchWarn(@"[uYouPatches] Failed to restore playback rate: %@", e);
             }
@@ -657,9 +663,10 @@ static void UYTSavePlaybackRate(float rate) {
     // Restore saved playback rate when player appears (on next runloop)
     float savedRate = [[NSUserDefaults standardUserDefaults] floatForKey:@"uYouSavedPlaybackRate"];
     if (savedRate > 0.0f && savedRate != 1.0f) {
+        __weak __typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             @try {
-                [self setPlaybackRate:savedRate];
+                [weakSelf setPlaybackRate:savedRate];
             } @catch (NSException *e) {
                 UYTPatchWarn(@"[uYouPatches] Failed to restore playback rate on appear: %@", e);
             }

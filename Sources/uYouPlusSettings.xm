@@ -341,11 +341,14 @@ NSString *cacheDescription = [NSString stringWithFormat:@"%@", GetCacheSize()];
         accessibilityIdentifier:nil
         detailTextBlock:nil
         selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
+            __weak __typeof(self) weakSelf = self;
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                 NSString *cachePath = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
                 [[NSFileManager defaultManager] removeItemAtPath:cachePath error:nil];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"MSG_DONE") firstResponder:[self parentResponder]] send];
+                    __typeof(self) manager = weakSelf;
+                    if (!manager) return;
+                    [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"MSG_DONE") firstResponder:[manager parentResponder]] send];
                 });
             });
             return YES;
